@@ -676,6 +676,12 @@ elif [ -d "/var/www/html/DialecticServer" ]; then
     echo "WARNING: DialecticServer background runtime was not started because its database is not ready."
 fi
 
+# Mirthwood: Echoes serves its own loopback web page (17841) when its installed release supports it.
+echoes_runtime=/opt/mirthwood-echoes/current/echoes-runtime.py
+if [ -f "$echoes_runtime" ] && /usr/bin/python3 -I -B "$echoes_runtime" capabilities >/dev/null 2>&1; then
+    /usr/bin/python3 -I -B "$echoes_runtime" web start || echo "WARNING: The Mirthwood: Echoes web page did not start."
+fi
+
 # Create symbolic link for Apache error log if it doesn't exist
 if [ -d "/var/www/html/HerikaServer" ] && [ ! -e "/var/www/html/HerikaServer/log/apache_error.log" ]; then
   mkdir -p /var/www/html/HerikaServer/log/
@@ -968,6 +974,7 @@ fi
 if [ -x /usr/local/bin/ddistro_reign ]; then /usr/local/bin/ddistro_reign stop; fi
 if [ -x /etc/init.d/lorkhanserver-worker ]; then service lorkhanserver-worker stop; fi
 if [ -x /home/dwemer/higgs-tts/service.sh ]; then /home/dwemer/higgs-tts/service.sh stop; fi
+if [ -f /opt/mirthwood-echoes/current/echoes-runtime.py ]; then /usr/bin/python3 -I -B /opt/mirthwood-echoes/current/echoes-runtime.py web stop >/dev/null 2>&1 || true; fi
 killall -15 -u dwemer
 
 /etc/init.d/apache2 stop
