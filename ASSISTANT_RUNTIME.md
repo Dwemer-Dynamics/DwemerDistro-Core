@@ -371,8 +371,9 @@ answered with an error to Codex. `thread/read` replies and `thread/list` entries
 ### ddistro_read dynamic tool
 
 When the client's `initialize` has `capabilities.experimentalApi: true` (a boolean; anything
-else is refused), every `thread/start` gets the broker's own declaration
-`dynamicTools: [ddistro_read]`. Clients cannot send `dynamicTools`; older clients that do not
+else is refused), every Launcher `thread/start` gets the broker's own declaration
+`dynamicTools`, starting with `ddistro_read` and, for a Launcher session, ending with
+`ddistro_aran`. An in-game session gets an empty list. Clients cannot send `dynamicTools`; older clients that do not
 opt in get no tool and are otherwise unchanged. Codex 0.163.0 refuses `dynamicTools` without
 that capability. The declaration (`TOOL_SPEC` in `bin/ddistro_agent`) is one function with
 strict input `{"operation": "inventory"|"status"|"models"|"logs"|"health"|"performance"|"model_options"|"update_check", "product"?,
@@ -436,13 +437,58 @@ the `dynamicToolCall` item, so the launcher can show a partial-check notice from
 reachable through the tool. Codex reports the call to the client as its usual
 `dynamicToolCall` item notifications.
 
+### ddistro_aran dynamic tool
+
+A Launcher session declares `ddistro_aran` (`ARAN_SPEC`) on `thread/start` and on an external
+engine's thread start. An in-game session does not, and a forged call is `permission_denied`
+before any request. The public Assistant API is unchanged: mods stay on `chat` and have no
+ARAN tool, approval or action.
+
+The broker checks the ARAN registry entry for a ready installation and reads
+the pairing token from its private config. It supports the fixed
+`/AranServer/` and `/custom-mods/aran/` layouts. It connects only to
+`127.0.0.1` at the configured custom-mods port. These are the routes for the
+named server layout. The custom-mod layout uses the same endpoints.
+
+| Operation | HTTP |
+|---|---|
+| `census` | `GET /AranServer/empire.php` |
+| `snapshot` | `GET /AranServer/snapshot.php` (latest map; ARAN has no snapshot history) |
+| `universe` | `GET /AranServer/universe.php?view=summary` (optional `generation`; partial sightings do not establish absence) |
+| `universe_evidence` | `GET /AranServer/universe-evidence.php?view=summary` (optional `generation`) |
+| `universe_supply` | `GET /AranServer/universe-supply.php` with a typed `ware`, destination `warehouse` sector, `quantity`, `maxUnitPrice`, `budget` and `generation` (read only) |
+| `dock_history` | `GET /AranServer/commands.php` |
+| `dock_preview` | `POST /AranServer/commands.php` `preview-dock-batch` (the server rolls it back) |
+| `queue_dock` | `POST /AranServer/commands.php` `queue-dock-batch` |
+| `routes` | `GET /AranServer/routes.php` |
+| `route_preview` | `GET /AranServer/trade-preview.php?routeId=` |
+| `trade_history` | `GET /AranServer/trade-runs.php` |
+| `queue_trade` | `POST /AranServer/trade-runs.php` `start` (1–8 cycles) |
+
+The bearer token is read from the installed config and sent only on that loopback request.
+It is not a tool argument, not put in a URL, and not returned. Redirects are refused and not
+followed. Answers over 256 KiB, or a tool reply that would have to be clipped, are
+`output_too_large` rather than a shortened fleet. There is no shell and no general network.
+
+`queue_dock` and `queue_trade` require an explicit user request and a `reason`. The broker
+stores one proposal and sends `ddistro/action/proposed` with `action: "aran"`, the fixed
+method, path and body, and waits for `ddistro/action/decide`. `approve` sends that stored
+body once. `cancel`, expiry, a new turn or the end of the session sends nothing. The reply
+keeps `executed: false` and `x3: "manual"`. `queued: true` means only that ARAN stored the
+request. Staging and flight in X3 stay manual.
+
+Use a Launcher build that supports the ARAN approval card. It shows the
+exact queue targets and sends the user's decision through the trusted relay.
+If a write's outcome is unknown, check ARAN history by request ID before
+trying again.
+
 ### ddistro_memory dynamic tool
 
 When the session starts, `serve` runs `ddistro memory status --json` (the same trusted-helper
 rules as below; it never creates the database). Only if that succeeds with `settings.retrieval`
-true does every `thread/start` of an opted-in client get `dynamicTools: [ddistro_read,
-ddistro_memory]`; otherwise only `ddistro_read` is declared and `ddistro_memory` calls are
-refused as an unknown tool. A setting changed during a session takes effect for the
+true does a Launcher session also declare `ddistro_memory`; otherwise `ddistro_memory` calls are
+refused as an unknown tool. `ddistro_aran` is separate and is declared for every Launcher
+session. A setting changed during a session takes effect for the
 declaration in the next session, but the CLI checks the current settings on every call.
 
 The declaration (`MEMORY_SPEC`) is strict: `{"operation": "search"|"remember", "query"?:
