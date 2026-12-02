@@ -1,9 +1,11 @@
 {
   "schema_version": 1,
-  "catalog_version": "2026.10.20-1",
+  "catalog_version": "2026.12.01-1",
   "components": [
     {"id": "cuda", "aliases": [], "name": "CUDA", "role": "gpu_runtime", "listed": true,
      "installed": {"any": [{"which": "nvcc"}, {"exists": "/usr/bin/nvcc"}, {"exists": "/usr/local/cuda/bin/nvcc"}]}},
+    {"id": "dotnet", "aliases": [], "name": ".NET 10 Runtime", "role": "runtime", "listed": true,
+     "installed": {"all": [{"file": "/usr/share/dotnet/dotnet"}, {"glob": "/usr/share/dotnet/shared/Microsoft.AspNetCore.App/10.*"}]}},
     {"id": "lmstudio", "aliases": [], "name": "LLM Studio", "role": "llm", "listed": true,
      "installed": {"file": "/home/dwemer/.lmstudio/bin/lms"}},
     {"id": "minime", "aliases": ["minime_t5"], "name": "Minime and TXT2VEC", "role": "embeddings", "listed": true,
