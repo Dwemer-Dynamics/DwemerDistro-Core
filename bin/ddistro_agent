@@ -2823,7 +2823,7 @@ ARAN_FILE_LIMIT = 64 * 1024
 ARAN_MAX_INT = 9007199254740991
 ARAN_MAX_CYCLES = 8
 ARAN_MAX_SHIPS = 32
-ARAN_READS = ("census", "snapshot", "dock_history", "dock_preview", "routes", "route_preview", "trade_history")
+ARAN_READS = ("census", "snapshot", "universe", "universe_evidence", "universe_supply", "dock_history", "dock_preview", "routes", "route_preview", "trade_history")
 ARAN_WRITES = ("queue_dock", "queue_trade")
 ARAN_OPERATIONS = ARAN_READS + ARAN_WRITES
 ARAN_ERROR_CODES = ("unauthorized", "not_found", "conflict", "invalid_request", "method_not_allowed", "unavailable")
@@ -2835,6 +2835,9 @@ ARAN_SECTOR = re.compile(r"^(0|[1-9][0-9]{0,3}):(0|[1-9][0-9]{0,3})\Z")
 ARAN_ROUTES = {
     "census": ("GET", "/AranServer/empire.php"),
     "snapshot": ("GET", "/AranServer/snapshot.php"),
+    "universe": ("GET", "/AranServer/universe.php?view=summary"),
+    "universe_evidence": ("GET", "/AranServer/universe-evidence.php?view=summary"),
+    "universe_supply": ("GET", "/AranServer/universe-supply.php"),
     "dock_history": ("GET", "/AranServer/commands.php"),
     "dock_preview": ("POST", "/AranServer/commands.php"),
     "queue_dock": ("POST", "/AranServer/commands.php"),
@@ -2844,9 +2847,10 @@ ARAN_ROUTES = {
     "queue_trade": ("POST", "/AranServer/trade-runs.php"),
 }
 ARAN_FIELDS = {
-    "census": ("operation",), "snapshot": ("operation",), "dock_history": ("operation",),
+    "census": ("operation",), "snapshot": ("operation",), "universe": ("operation", "generation"), "universe_evidence": ("operation", "generation"), "dock_history": ("operation",),
     "routes": ("operation",), "trade_history": ("operation",),
     "route_preview": ("operation", "routeId"),
+    "universe_supply": ("operation", "generation", "ware", "warehouse", "quantity", "maxUnitPrice", "budget"),
     "dock_preview": ("operation", "generation", "sequence", "stationId", "sectorId", "ships"),
     "queue_dock": ("operation", "generation", "sequence", "stationId", "sectorId", "ships", "reason"),
     "queue_trade": ("operation", "requestId", "generation", "sequence", "routeId", "revision", "shipId",
@@ -2856,7 +2860,7 @@ ARAN_SPEC = {
     "type": "function", "name": ARAN_TOOL,
     "description": "Read the installed ARAN server on this machine, or ask the user to queue a dock batch or one saved "
                    "trade run. Reads: census (owned ships and stations), snapshot (latest map only; ARAN has no snapshot "
-                   "history), dock_history and trade_history (current generation), routes (saved routes), route_preview "
+                   "history), universe (counts and bounded observations for the requested generation or latest load, including NPC presence, docking and sale history; partial sightings do not establish absence), universe_evidence (typed decision evidence samples, scope, and citations for the requested generation or latest load), universe_supply (read-only supplier and freighter evidence; observedDockedQuote is historical context; preserve the sale and docking citations and report any missing menu or idle qualification), dock_history and trade_history (current generation), routes (saved routes), route_preview "
                    "(one saved route), dock_preview (a dock batch the server rolls back). Writes, only when the user "
                    "explicitly asked in this turn: queue_dock and queue_trade. A write waits for ddistro/action/decide. "
                    "The Launcher approval card queues only after approval. queued means the ARAN server "
@@ -2865,6 +2869,11 @@ ARAN_SPEC = {
     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["operation"], "properties": {
         "operation": {"type": "string", "enum": list(ARAN_OPERATIONS)},
         "routeId": {"type": "string", "maxLength": 64, "description": "route_preview and queue_trade"},
+        "ware": {"type": "string", "maxLength": 13, "description": "universe_supply ware ID"},
+        "warehouse": {"type": "string", "maxLength": 9, "description": "universe_supply destination sector"},
+        "quantity": {"type": "integer", "minimum": 1, "description": "universe_supply quantity"},
+        "maxUnitPrice": {"type": "integer", "minimum": 1, "description": "universe_supply maximum credits per unit"},
+        "budget": {"type": "integer", "minimum": 0, "description": "universe_supply total credit budget"},
         "requestId": {"type": "string", "maxLength": 64, "description": "queue_trade"},
         "generation": {"type": "integer", "minimum": 1, "description": "dock_preview, queue_dock and queue_trade"},
         "sequence": {"type": "integer", "minimum": 1, "description": "dock_preview, queue_dock and queue_trade"},
@@ -2934,6 +2943,26 @@ def aran_ships(value):
     return ships
 
 
+def aran_supply_path(arguments):
+    """Encode the fixed supplier query from typed Assistant arguments."""
+    from urllib.parse import urlencode
+
+    ware = arguments.get("ware")
+    if not isinstance(ware, str) or not re.fullmatch(r"W-[1-9][0-9]{0,4}-(0|[1-9][0-9]{0,4})", ware):
+        raise PolicyError(-32602, "ware must be a typed ware ID")
+    if any(int(part) > 65535 for part in ware.split("-")[1:]):
+        raise PolicyError(-32602, "ware ID is out of range")
+    budget = arguments.get("budget")
+    if type(budget) is not int or not 0 <= budget <= 2147483647:
+        raise PolicyError(-32602, "budget is out of range")
+    query = {"generation": aran_counter(arguments.get("generation")), "ware": ware,
+             "warehouse": aran_sector(arguments.get("warehouse")),
+             "quantity": aran_counter(arguments.get("quantity"), 2147483647, "quantity"),
+             "maxUnitPrice": aran_counter(arguments.get("maxUnitPrice"), 2147483647, "maxUnitPrice"),
+             "budget": budget, "view": "summary"}
+    return ARAN_ROUTES["universe_supply"][1] + "?" + urlencode(query)
+
+
 def aran_plan(arguments):
     """The exact fixed request for one tool call. The model cannot choose a host, path or HTTP operation."""
     if not isinstance(arguments, dict):
@@ -2943,6 +2972,14 @@ def aran_plan(arguments):
         raise PolicyError(-32602, "operation must be one of " + ", ".join(ARAN_OPERATIONS))
     reject_unknown(arguments, ARAN_FIELDS[operation])
     method, path = ARAN_ROUTES[operation]
+    if operation in ("universe", "universe_evidence") and "generation" in arguments:
+        generation = aran_counter(arguments["generation"], name="generation")
+        return {"operation": operation, "method": method, "path": path + "&generation=" + str(generation),
+                "body": None, "write": False, "routeId": None, "reason": None, "generation": generation}
+    if operation == "universe_supply":
+        return {"operation": operation, "method": method, "path": aran_supply_path(arguments),
+                "body": None, "write": False, "routeId": None, "reason": None,
+                "query": {key: arguments[key] for key in ARAN_FIELDS[operation][1:]}}
     route_id = None
     body = None
     if operation == "route_preview":
@@ -2980,6 +3017,17 @@ def aran_check_plan(plan):
         if not isinstance(route_id, str) or not ARAN_TEXT_ID.match(route_id):
             raise AranFailure("invalid_arguments", "ARAN operation is not available")
         path = "/AranServer/trade-preview.php?routeId=" + route_id
+    if plan["operation"] in ("universe", "universe_evidence") and "generation" in plan:
+        try:
+            generation = aran_counter(plan["generation"], name="generation")
+        except PolicyError:
+            raise AranFailure("invalid_arguments", "ARAN operation is not available") from None
+        path += "&generation=" + str(generation)
+    if plan["operation"] == "universe_supply":
+        try:
+            path = aran_supply_path(plan.get("query") or {})
+        except (PolicyError, AttributeError):
+            raise AranFailure("invalid_arguments", "ARAN operation is not available") from None
     if plan.get("path") != path or not plan["path"].startswith("/AranServer/"):
         raise AranFailure("invalid_arguments", "ARAN operation is not available")
     body = plan.get("body")

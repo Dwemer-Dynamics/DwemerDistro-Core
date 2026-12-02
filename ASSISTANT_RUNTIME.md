@@ -454,6 +454,9 @@ named server layout. The custom-mod layout uses the same endpoints.
 |---|---|
 | `census` | `GET /AranServer/empire.php` |
 | `snapshot` | `GET /AranServer/snapshot.php` (latest map; ARAN has no snapshot history) |
+| `universe` | `GET /AranServer/universe.php?view=summary` (optional `generation`; partial sightings do not establish absence) |
+| `universe_evidence` | `GET /AranServer/universe-evidence.php?view=summary` (optional `generation`) |
+| `universe_supply` | `GET /AranServer/universe-supply.php` with a typed `ware`, destination `warehouse` sector, `quantity`, `maxUnitPrice`, `budget` and `generation` (read only) |
 | `dock_history` | `GET /AranServer/commands.php` |
 | `dock_preview` | `POST /AranServer/commands.php` `preview-dock-batch` (the server rolls it back) |
 | `queue_dock` | `POST /AranServer/commands.php` `queue-dock-batch` |
