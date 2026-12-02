@@ -434,7 +434,7 @@ gets presence only until code adds a check for it.
   has exactly `id`, `aliases` (0 to 4), `name`, `role`, `listed`, `installed`, and optionally
   `startup`; unknown keys, duplicate keys, and an id or alias used twice make the whole file
   invalid. Ids and aliases match `^[a-z][a-z0-9_]{1,31}$`. `role` is one of `llm`,
-  `embeddings`, `tts`, `stt`, `mcp`, `dashboard`, `gpu_runtime`. `name` is a display label
+  `embeddings`, `tts`, `stt`, `mcp`, `dashboard`, `gpu_runtime`, `runtime`. `name` is a display label
   only (1 to 64 printable characters, no control characters, unchanged by secret
   redaction) and is never used as a path. At most 32 entries may declare `startup`.
 - A rule is one test, or `{"all": [...]}` / `{"any": [...]}` over 1 to 4 tests (no nesting).
