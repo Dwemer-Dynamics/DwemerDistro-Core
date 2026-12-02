@@ -2802,6 +2802,408 @@ def memory_value(arguments, key, limit):
     return value
 
 
+# Trusted Launcher ARAN tool. One declaration, fixed loopback files, no shell and no model-supplied URL.
+# Queue writes wait on the existing ddistro/action/decide path. X3 staging stays manual.
+ARAN_TOOL = "ddistro_aran"
+ARAN_ID = "aran"
+ARAN_FOLDER = "AranServer"
+ARAN_WEB_ROOT = "/var/www/html/" + ARAN_FOLDER
+ARAN_CONFIG_REL = "config/config.php"
+ARAN_REGISTRY = "/var/lib/dwemerdistro-custom-mods/registry/aran.json"
+ARAN_SERVICES = "/etc/dwemerdistro_services.conf"
+ARAN_CONFIG = ARAN_WEB_ROOT + "/" + ARAN_CONFIG_REL
+ARAN_CUSTOM_ROOT = "/var/www/html/custom-mods/aran"
+ARAN_CUSTOM_CONFIG = ARAN_CUSTOM_ROOT + "/" + ARAN_CONFIG_REL
+ARAN_HOST = "127.0.0.1"
+ARAN_PORT_DEFAULT = 19000
+ARAN_PORT_MIN, ARAN_PORT_MAX = 19000, 19999
+ARAN_TIMEOUT = 15
+ARAN_RESPONSE_LIMIT = 256 * 1024
+ARAN_FILE_LIMIT = 64 * 1024
+ARAN_MAX_INT = 9007199254740991
+ARAN_MAX_CYCLES = 8
+ARAN_MAX_SHIPS = 32
+ARAN_READS = ("census", "snapshot", "dock_history", "dock_preview", "routes", "route_preview", "trade_history")
+ARAN_WRITES = ("queue_dock", "queue_trade")
+ARAN_OPERATIONS = ARAN_READS + ARAN_WRITES
+ARAN_ERROR_CODES = ("unauthorized", "not_found", "conflict", "invalid_request", "method_not_allowed", "unavailable")
+ARAN_PORT_LINE = re.compile(r'^CUSTOM_MODS_PORT=("?)([0-9]{1,5})\1\Z')
+ARAN_TOKEN = re.compile(r"'token'\s*=>\s*'([0-9a-fA-F]{32,128})'")
+ARAN_TEXT_ID = re.compile(r"^[A-Za-z0-9-]{1,64}\Z")
+ARAN_SHIP_ID = re.compile(r"^[A-Za-z0-9-]{1,32}\Z")
+ARAN_SECTOR = re.compile(r"^(0|[1-9][0-9]{0,3}):(0|[1-9][0-9]{0,3})\Z")
+ARAN_ROUTES = {
+    "census": ("GET", "/AranServer/empire.php"),
+    "snapshot": ("GET", "/AranServer/snapshot.php"),
+    "dock_history": ("GET", "/AranServer/commands.php"),
+    "dock_preview": ("POST", "/AranServer/commands.php"),
+    "queue_dock": ("POST", "/AranServer/commands.php"),
+    "routes": ("GET", "/AranServer/routes.php"),
+    "route_preview": ("GET", "/AranServer/trade-preview.php"),
+    "trade_history": ("GET", "/AranServer/trade-runs.php"),
+    "queue_trade": ("POST", "/AranServer/trade-runs.php"),
+}
+ARAN_FIELDS = {
+    "census": ("operation",), "snapshot": ("operation",), "dock_history": ("operation",),
+    "routes": ("operation",), "trade_history": ("operation",),
+    "route_preview": ("operation", "routeId"),
+    "dock_preview": ("operation", "generation", "sequence", "stationId", "sectorId", "ships"),
+    "queue_dock": ("operation", "generation", "sequence", "stationId", "sectorId", "ships", "reason"),
+    "queue_trade": ("operation", "requestId", "generation", "sequence", "routeId", "revision", "shipId",
+                    "requestedCycles", "reason"),
+}
+ARAN_SPEC = {
+    "type": "function", "name": ARAN_TOOL,
+    "description": "Read the installed ARAN server on this machine, or ask the user to queue a dock batch or one saved "
+                   "trade run. Reads: census (owned ships and stations), snapshot (latest map only; ARAN has no snapshot "
+                   "history), dock_history and trade_history (current generation), routes (saved routes), route_preview "
+                   "(one saved route), dock_preview (a dock batch the server rolls back). Writes, only when the user "
+                   "explicitly asked in this turn: queue_dock and queue_trade. A write waits for ddistro/action/decide. "
+                   "The Launcher approval card queues only after approval. queued means the ARAN server "
+                   "stored the request. X3 staging and flight stay manual. This tool has no shell, no general network, "
+                   "and no token.",
+    "inputSchema": {"type": "object", "additionalProperties": False, "required": ["operation"], "properties": {
+        "operation": {"type": "string", "enum": list(ARAN_OPERATIONS)},
+        "routeId": {"type": "string", "maxLength": 64, "description": "route_preview and queue_trade"},
+        "requestId": {"type": "string", "maxLength": 64, "description": "queue_trade"},
+        "generation": {"type": "integer", "minimum": 1, "description": "dock_preview, queue_dock and queue_trade"},
+        "sequence": {"type": "integer", "minimum": 1, "description": "dock_preview, queue_dock and queue_trade"},
+        "revision": {"type": "integer", "minimum": 1, "description": "queue_trade"},
+        "stationId": {"type": "string", "maxLength": 64, "description": "dock_preview and queue_dock"},
+        "sectorId": {"type": "string", "maxLength": 9, "description": "dock_preview and queue_dock, like 0:1"},
+        "shipId": {"type": "string", "maxLength": 32, "description": "queue_trade"},
+        "requestedCycles": {"type": "integer", "minimum": 1, "maximum": ARAN_MAX_CYCLES, "description": "queue_trade"},
+        "ships": {"type": "array", "minItems": 1, "maxItems": ARAN_MAX_SHIPS, "description": "dock_preview and queue_dock",
+                  "items": {"type": "object", "additionalProperties": False, "required": ["shipId", "requestId"],
+                            "properties": {"shipId": {"type": "string", "maxLength": 32},
+                                           "requestId": {"type": "string", "maxLength": 64}}}},
+        "reason": {"type": "string", "maxLength": ACTION_REASON_CHARS,
+                   "description": "queue_dock and queue_trade: one plain sentence shown on the approval card"}}},
+}
+
+
+class AranFailure(Exception):
+    """A fixed ARAN error. unknown means a write may have reached the server and must not be retried."""
+
+    def __init__(self, code, message, unknown=False):
+        self.code = code
+        self.message = message
+        self.unknown = unknown
+        super().__init__(message)
+
+
+def aran_counter(value, maximum=ARAN_MAX_INT, name="generation"):
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
+        raise PolicyError(-32602, "%s must be an integer from 1 to %d" % (name, maximum))
+    return value
+
+
+def aran_text_id(arguments, key):
+    value = arguments.get(key)
+    if not isinstance(value, str) or not ARAN_TEXT_ID.match(value):
+        raise PolicyError(-32602, "%s must be 1-64 letters, digits or hyphens" % key)
+    return value
+
+
+def aran_ship_id(value):
+    if not isinstance(value, str) or not ARAN_SHIP_ID.match(value):
+        raise PolicyError(-32602, "shipId must be 1-32 letters, digits or hyphens")
+    return value
+
+
+def aran_sector(value):
+    if not isinstance(value, str) or not ARAN_SECTOR.match(value):
+        raise PolicyError(-32602, "sectorId must look like 0:1")
+    return value
+
+
+def aran_ships(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= ARAN_MAX_SHIPS:
+        raise PolicyError(-32602, "ships must be 1-%d orders" % ARAN_MAX_SHIPS)
+    ships, seen_ships, seen_requests = [], set(), set()
+    for ship in value:
+        if not isinstance(ship, dict):
+            raise PolicyError(-32602, "each ship must be an object")
+        reject_unknown(ship, ("shipId", "requestId"))
+        ship_id, request_id = aran_ship_id(ship.get("shipId")), aran_text_id(ship, "requestId")
+        if ship_id in seen_ships or request_id in seen_requests:
+            raise PolicyError(-32602, "ships must use distinct shipId and requestId values")
+        seen_ships.add(ship_id)
+        seen_requests.add(request_id)
+        ships.append({"shipId": ship_id, "requestId": request_id})
+    return ships
+
+
+def aran_plan(arguments):
+    """The exact fixed request for one tool call. The model cannot choose a host, path or HTTP operation."""
+    if not isinstance(arguments, dict):
+        raise PolicyError(-32602, "arguments must be an object")
+    operation = arguments.get("operation")
+    if operation not in ARAN_OPERATIONS:
+        raise PolicyError(-32602, "operation must be one of " + ", ".join(ARAN_OPERATIONS))
+    reject_unknown(arguments, ARAN_FIELDS[operation])
+    method, path = ARAN_ROUTES[operation]
+    route_id = None
+    body = None
+    if operation == "route_preview":
+        route_id = aran_text_id(arguments, "routeId")
+        path = "/AranServer/trade-preview.php?routeId=" + route_id
+    elif operation in ("dock_preview", "queue_dock"):
+        body = {"operation": "preview-dock-batch" if operation == "dock_preview" else "queue-dock-batch",
+                "generation": aran_counter(arguments.get("generation"), name="generation"),
+                "sequence": aran_counter(arguments.get("sequence"), name="sequence"),
+                "stationId": aran_text_id(arguments, "stationId"),
+                "sectorId": aran_sector(arguments.get("sectorId")),
+                "ships": aran_ships(arguments.get("ships"))}
+    elif operation == "queue_trade":
+        body = {"operation": "start", "requestId": aran_text_id(arguments, "requestId"),
+                "generation": aran_counter(arguments.get("generation"), name="generation"),
+                "sequence": aran_counter(arguments.get("sequence"), name="sequence"),
+                "routeId": aran_text_id(arguments, "routeId"),
+                "revision": aran_counter(arguments.get("revision"), name="revision"),
+                "shipId": aran_ship_id(arguments.get("shipId")),
+                "requestedCycles": aran_counter(arguments.get("requestedCycles"), ARAN_MAX_CYCLES, "requestedCycles")}
+    return {"operation": operation, "method": method, "path": path, "body": body,
+            "write": operation in ARAN_WRITES, "routeId": route_id,
+            "reason": memory_value(arguments, "reason", ACTION_REASON_CHARS) if operation in ARAN_WRITES else None}
+
+
+def aran_check_plan(plan):
+    """Refuse anything that is not a plan aran_plan could have built."""
+    if not isinstance(plan, dict) or plan.get("operation") not in ARAN_OPERATIONS:
+        raise AranFailure("invalid_arguments", "ARAN operation is not available")
+    method, path = ARAN_ROUTES[plan["operation"]]
+    if plan.get("method") != method or plan.get("write") != (plan["operation"] in ARAN_WRITES):
+        raise AranFailure("invalid_arguments", "ARAN operation is not available")
+    if plan["operation"] == "route_preview":
+        route_id = plan.get("routeId")
+        if not isinstance(route_id, str) or not ARAN_TEXT_ID.match(route_id):
+            raise AranFailure("invalid_arguments", "ARAN operation is not available")
+        path = "/AranServer/trade-preview.php?routeId=" + route_id
+    if plan.get("path") != path or not plan["path"].startswith("/AranServer/"):
+        raise AranFailure("invalid_arguments", "ARAN operation is not available")
+    body = plan.get("body")
+    if method == "GET":
+        if body is not None:
+            raise AranFailure("invalid_arguments", "ARAN operation is not available")
+        return
+    if not isinstance(body, dict) or any(key in body for key in ("token", "password", "authorization", "url", "host")):
+        raise AranFailure("invalid_arguments", "ARAN operation is not available")
+    expected = "preview-dock-batch" if plan["operation"] == "dock_preview" else (
+        "queue-dock-batch" if plan["operation"] == "queue_dock" else "start")
+    if body.get("operation") != expected:
+        raise AranFailure("invalid_arguments", "ARAN operation is not available")
+
+
+def aran_port(text):
+    """CUSTOM_MODS_PORT from the services file, read as data. The last valid assignment wins."""
+    port = ARAN_PORT_DEFAULT
+    if text is None:
+        return port
+    if not isinstance(text, str):
+        raise AranFailure("untrusted_install", "ARAN's port configuration is not trusted")
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("#") or "CUSTOM_MODS_PORT" not in line:
+            continue
+        match = ARAN_PORT_LINE.match(line)
+        if not match or not ARAN_PORT_MIN <= int(match.group(2)) <= ARAN_PORT_MAX:
+            raise AranFailure("untrusted_install", "ARAN's port configuration is not trusted")
+        port = int(match.group(2))
+    return port
+
+
+def aran_token(text):
+    if not isinstance(text, str) or len(text) > ARAN_FILE_LIMIT:
+        raise AranFailure("untrusted_install", "ARAN's installed config is not trusted")
+    found = ARAN_TOKEN.findall(text)
+    if len(found) != 1:
+        raise AranFailure("untrusted_install", "ARAN's installed config is not trusted")
+    return found[0]
+
+
+def aran_install_from_texts(registry, services, config):
+    """Trusted install facts from the three fixed files. The HTTP host is always loopback."""
+    try:
+        entry = json.loads(registry)
+    except (ValueError, TypeError):
+        raise AranFailure("untrusted_install", "ARAN's registry is not trusted")
+    if not isinstance(entry, dict) or entry.get("id") != ARAN_ID or entry.get("server_folder") not in ("", ARAN_FOLDER):
+        raise AranFailure("untrusted_install", "ARAN's registry is not trusted")
+    setup = entry.get("setup")
+    expected = ARAN_WEB_ROOT if entry["server_folder"] else ARAN_CUSTOM_ROOT
+    folder = entry.get("folder", expected)
+    if (not isinstance(setup, dict) or setup.get("config_path") != ARAN_CONFIG_REL or folder != expected):
+        raise AranFailure("untrusted_install", "ARAN's registry is not trusted")
+    state = entry.get("state")
+    if state == "unregistered":
+        raise AranFailure("not_installed", "ARAN is not installed")
+    if state != "ready":
+        raise AranFailure("not_ready", "ARAN is registered but not ready")
+    install = {"host": ARAN_HOST, "port": aran_port(services), "token": aran_token(config)}
+    if not entry["server_folder"]:
+        install["custom_root"] = True
+    return install
+
+
+def aran_read_fixed(path):
+    """Read one of the three fixed ARAN files. Symlinks and other paths are refused."""
+    if path not in (ARAN_REGISTRY, ARAN_SERVICES, ARAN_CONFIG, ARAN_CUSTOM_CONFIG):
+        raise AranFailure("untrusted_install", "ARAN config path is fixed")
+    # Pin each parent during the walk so a linked directory cannot redirect the credential read.
+    parent = os.open("/", O_PATH_DIR)
+    try:
+        parts = path.strip("/").split("/")
+        for part in parts[:-1]:
+            child = os.open(part, O_PATH_DIR, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=parent)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise AranFailure("untrusted_install", "ARAN config could not be read") from exc
+    finally:
+        os.close(parent)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or os.name == "posix" and info.st_mode & 0o002:
+            raise AranFailure("untrusted_install", "ARAN config is not a regular file")
+        chunks, remaining = [], ARAN_FILE_LIMIT + 1
+        while remaining:
+            block = os.read(fd, min(65536, remaining))
+            if not block:
+                break
+            chunks.append(block)
+            remaining -= len(block)
+        data = b"".join(chunks)
+        if len(data) > ARAN_FILE_LIMIT:
+            raise AranFailure("untrusted_install", "ARAN config is too large")
+        return data.decode("utf-8")
+    finally:
+        os.close(fd)
+
+
+def aran_load_install():
+    try:
+        registry = aran_read_fixed(ARAN_REGISTRY)
+    except FileNotFoundError:
+        raise AranFailure("not_installed", "ARAN is not installed")
+    try:
+        services = aran_read_fixed(ARAN_SERVICES)
+    except FileNotFoundError:
+        services = ""
+    try:
+        entry = json.loads(registry)
+        config = aran_read_fixed(ARAN_CUSTOM_CONFIG if isinstance(entry, dict) and entry.get("server_folder") == ""
+                                 else ARAN_CONFIG)
+    except FileNotFoundError:
+        raise AranFailure("not_installed", "ARAN is not installed")
+    except ValueError as exc:
+        raise AranFailure("untrusted_install", "ARAN's registry is not trusted") from exc
+    return aran_install_from_texts(registry, services, config)
+
+
+def aran_scrub(value, token):
+    """Drop secret-shaped keys and the installed token before a response can reach the model."""
+    if isinstance(value, str):
+        return value.replace(token, "[redacted]") if token else value
+    if isinstance(value, list):
+        return [aran_scrub(item, token) for item in value]
+    if isinstance(value, dict):
+        return {str(key)[:128]: aran_scrub(item, token) for key, item in value.items()
+                if str(key).lower() not in ("token", "password", "authorization", "secret")}
+    return value
+
+
+def aran_read_limited(response, limit):
+    chunks, total = [], 0
+    while total <= limit:
+        block = response.read(min(65536, limit - total + 1))
+        if not block:
+            break
+        chunks.append(block)
+        total += len(block)
+        if total > limit:
+            raise AranFailure("response_too_large", "ARAN's answer exceeded the assistant limit")
+    return b"".join(chunks)
+
+
+def aran_error_code(status, body):
+    code = {400: "invalid_request", 401: "unauthorized", 404: "not_found", 405: "method_not_allowed",
+            409: "conflict", 503: "unavailable"}.get(status, "unavailable")
+    if isinstance(body, dict) and set(body) <= {"error"} and body.get("error") in ARAN_ERROR_CODES:
+        return body["error"]
+    return code
+
+
+def aran_perform(install, plan, connect=None):
+    """One fixed loopback call. Redirects are errors and are not followed."""
+    aran_check_plan(plan)
+    if not isinstance(install, dict) or install.get("host") != ARAN_HOST:
+        raise AranFailure("untrusted_install", "ARAN is only reached on loopback")
+    port, token = install.get("port"), install.get("token")
+    if isinstance(port, bool) or not isinstance(port, int) or not ARAN_PORT_MIN <= port <= ARAN_PORT_MAX:
+        raise AranFailure("untrusted_install", "ARAN's port configuration is not trusted")
+    if not isinstance(token, str) or not ARAN_TOKEN.match("'token' => '%s'" % token):
+        raise AranFailure("untrusted_install", "ARAN's installed config is not trusted")
+    payload = None if plan["body"] is None else json.dumps(
+        plan["body"], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if payload is not None and token.encode("utf-8") in payload:
+        raise AranFailure("invalid_arguments", "ARAN operation is not available")
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/json", "User-Agent": "ddistro_aran"}
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+    opener = connect or http.client.HTTPConnection
+    unknown = plan["write"]
+    try:
+        conn = opener(ARAN_HOST, port, timeout=ARAN_TIMEOUT)
+    except (OSError, TypeError, ValueError):
+        raise AranFailure("unavailable", "ARAN did not answer", unknown=unknown)
+    try:
+        try:
+            path = plan["path"]
+            if install.get("custom_root") is True:
+                path = "/custom-mods/aran/" + path.removeprefix("/AranServer/")
+            conn.request(plan["method"], path, body=payload, headers=headers)
+            response = conn.getresponse()
+        except (OSError, http.client.HTTPException, TypeError, ValueError):
+            raise AranFailure("unavailable", "ARAN did not answer", unknown=unknown)
+        status = response.status
+        if 300 <= status < 400:
+            raise AranFailure("redirect_refused", "ARAN redirected; Core does not follow redirects", unknown=unknown)
+        try:
+            raw = aran_read_limited(response, ARAN_RESPONSE_LIMIT)
+        except AranFailure as exc:
+            # A write that already answered, other than an explicit refusal, is not confirmed.
+            if unknown and status not in (400, 401, 404, 405, 409):
+                exc.unknown = True
+            raise
+        except (OSError, http.client.HTTPException, TypeError, ValueError):
+            raise AranFailure("unavailable", "ARAN did not answer", unknown=unknown)
+    finally:
+        conn.close()
+    confirmed_refusal = status in (400, 401, 404, 405, 409)
+    raw = raw.replace(token.encode("utf-8"), b"[redacted]")
+    try:
+        decoded = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        raise AranFailure("unavailable", "ARAN's answer was not JSON", unknown=unknown and not confirmed_refusal)
+    if not isinstance(decoded, dict):
+        raise AranFailure("unavailable", "ARAN's answer was not a JSON object", unknown=unknown and not confirmed_refusal)
+    decoded = aran_scrub(decoded, token)
+    if status != 200:
+        raise AranFailure(aran_error_code(status, decoded), "ARAN refused the request",
+                          unknown=unknown and not confirmed_refusal)
+    if "error" in decoded:
+        raise AranFailure("unavailable", "ARAN's answer was not usable", unknown=unknown)
+    return decoded
+
+
+def aran_exchange(plan):
+    return aran_perform(aran_load_install(), plan)
+
+
 def memory_argv(arguments, task_id, thread_id):
     """Exact ddistro argv for validated ddistro_memory arguments; provenance comes from the broker, never the model."""
     if not isinstance(arguments, dict):
@@ -3801,6 +4203,8 @@ class Broker:
         # ddistro_read is declared only after the client opts into experimentalApi; calls are answered here.
         self.experimental = False
         self.run_tool = run_tool
+        # Fixed ARAN loopback calls. Tests replace this; it never accepts a model-supplied URL.
+        self.aran_exchange = aran_exchange
         # ddistro_memory is declared too when the user's memory retrieval was on as the session started.
         self.memory = memory and client_kind == "launcher"
         # ddistro_explore: declared only when the access library was trusted at session start (access) and the client
@@ -4559,7 +4963,8 @@ class Broker:
                 + ([explore_spec(self._checkout(), self._services())] if EXPLORE_CAPABILITY in self.tools else [])
                 + ([EXEC_SPEC] if EXEC_CAPABILITY in self.tools else [])
                 + ([action_spec(self.actions)] if self.actions else [])
-                + ([run_tool_spec(self.live_run_auto, self.recovery, self.live_service)] if self.live_run else []))
+                + ([run_tool_spec(self.live_run_auto, self.recovery, self.live_service)] if self.live_run else [])
+                + ([ARAN_SPEC] if self.client_kind == "launcher" else []))
 
     def _service_list(self):
         """(ok, payload) of ddistro service list; ok only for the expected shape."""
@@ -4827,7 +5232,7 @@ class Broker:
             self.session_calls += 1
             if self.session_calls > TOOL_SESSION_CALLS:
                 return key, {"code": "session_tool_limit", "message": (
-                    "ddistro_read, ddistro_memory, ddistro_explore and ddistro_exec are limited to %d calls per "
+                    "ddistro_read, ddistro_memory, ddistro_explore, ddistro_exec and ddistro_aran are limited to %d calls per "
                     "assistant session; answer from the evidence already gathered and start a new session for more checks" % TOOL_SESSION_CALLS)}
             if key is None or thread_id not in self.threads:
                 return None, None  # refused as invalid by _run_tool_call
@@ -4848,7 +5253,7 @@ class Broker:
             else:
                 self._internal_request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
         return None, {"code": "turn_tool_limit", "message": (
-            "ddistro_read, ddistro_memory, ddistro_explore and ddistro_exec are limited to %d calls and %d KiB of "
+            "ddistro_read, ddistro_memory, ddistro_explore, ddistro_exec and ddistro_aran are limited to %d calls and %d KiB of "
             "output per turn together; stop calling them, answer from the evidence already gathered, and let the user ask again in a new turn"
             % (TOOL_TURN_CALLS, TOOL_TURN_TEXT // 1024))}
 
@@ -4897,11 +5302,13 @@ class Broker:
         try:
             try:
                 tool = params.get("tool")
-                if (tool not in (TOOL_NAME, MEMORY_TOOL, EXPLORE_TOOL, EXEC_TOOL, ACTION_TOOL)
+                if (tool not in (TOOL_NAME, MEMORY_TOOL, EXPLORE_TOOL, EXEC_TOOL, ACTION_TOOL, ARAN_TOOL)
                         or tool == MEMORY_TOOL and not self.memory
                         or tool == EXPLORE_TOOL and EXPLORE_CAPABILITY not in self.tools
                         or tool == EXEC_TOOL and EXEC_CAPABILITY not in self.tools
-                        or tool == ACTION_TOOL and not self.actions or params.get("namespace") is not None):
+                        or tool == ACTION_TOOL and not self.actions
+                        or tool == ARAN_TOOL and self.client_kind != "launcher"
+                        or params.get("namespace") is not None):
                     raise PolicyError(-32602, "unknown tool")
                 thread_id = params.get("threadId")
                 with self.state_lock:
@@ -4911,6 +5318,9 @@ class Broker:
                     raise PolicyError(-32602, "threadId does not belong to this task")
                 if tool == ACTION_TOOL:
                     self._run_action(request_id, params, key)
+                    return
+                if tool == ARAN_TOOL:
+                    self._run_aran(request_id, params, key)
                     return
                 checkout = (task_id, self.change_roots) if self._checkout() and isinstance(task_id, str) else None
                 argv = (memory_argv(params.get("arguments"), task_id, thread_id) if tool == MEMORY_TOOL
@@ -4931,6 +5341,137 @@ class Broker:
             with self.state_lock:
                 self.tool_jobs.discard(threading.current_thread())
             self.tool_slots.release()
+
+    # ddistro_aran
+    def _aran_reply(self, request_id, operation, document, key):
+        """The model's view of one ARAN call. executed is always false: X3 is never flown from here."""
+        operation = operation if operation in ARAN_OPERATIONS else None
+        document = sanitize(dict(document, tool=ARAN_TOOL, operation=operation, executed=False, x3="manual",
+                                 captured_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+        line = bounded_line({"result": document}, TOOL_TEXT_BUDGET)
+        # A clipped fleet document would look complete. Refuse it instead of shortening it.
+        if line is None or b'"ddistroTruncation"' in line:
+            document = {"tool": ARAN_TOOL, "operation": operation, "ok": False, "executed": False, "queued": False,
+                        "x3": "manual", "state": "failed", "error": {
+                            "code": "output_too_large", "message": "ARAN's answer exceeded the assistant limit"}}
+            text, success = json.dumps(document, separators=(",", ":")), False
+        else:
+            text, success = json.dumps(json.loads(line)["result"], separators=(",", ":")), document.get("ok") is True
+        if key is not None:
+            with self.state_lock:
+                budget = self.turn_budgets.get(key)
+                if budget is not None:
+                    budget[1] += len(text)
+        self._send_tool_result(request_id, {"success": success, "contentItems": [{"type": "inputText", "text": text}]})
+
+    def _aran_card(self, plan):
+        body = plan["body"]
+        if plan["operation"] == "queue_dock":
+            label = "Queue ARAN dock orders"
+            impact = "Queues %d dock order(s) at %s in sector %s for snapshot %s/%s. Server queue only; X3 is not flown." % (
+                len(body["ships"]), body["stationId"], body["sectorId"], body["generation"], body["sequence"])
+        else:
+            label = "Queue ARAN trade run"
+            impact = ("Queues trade run %s for ship %s on route %s revision %s, %s cycle(s), snapshot %s/%s. "
+                      "Server queue only; X3 is not flown.") % (
+                body["requestId"], body["shipId"], body["routeId"], body["revision"], body["requestedCycles"],
+                body["generation"], body["sequence"])
+        return label[:80], impact[:300]
+
+    def _aran_call(self, plan):
+        try:
+            return self.aran_exchange(plan)
+        except AranFailure as exc:
+            raise exc
+        except (OSError, ValueError, TypeError):
+            raise AranFailure("unavailable", "ARAN did not answer", unknown=plan.get("write") is True)
+
+    def _run_aran(self, request_id, params, key):
+        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        operation = arguments.get("operation") if isinstance(arguments.get("operation"), str) else None
+        try:
+            if self.client_kind != "launcher":
+                raise PolicyError(-32602, "unknown tool")
+            plan = aran_plan(arguments)
+            if plan["write"] and (not isinstance(params.get("turnId"), str) or not 0 < len(params["turnId"]) <= 128):
+                raise PolicyError(-32602, "turnId is required")
+        except PolicyError as exc:
+            self._aran_reply(request_id, operation, {"ok": False, "queued": False, "state": "refused", "error": {
+                "code": "invalid_arguments", "message": exc.message}}, key)
+            return
+        if plan["write"]:
+            self._propose_aran(request_id, params, plan, key)
+            return
+        self._aran_reply(request_id, plan["operation"], self._aran_result(plan, approved=False), key)
+
+    def _propose_aran(self, request_id, params, plan, key):
+        """Present the exact typed queue request to the trusted Launcher."""
+        thread_id, turn_id = params.get("threadId"), params.get("turnId")
+        proposal = {"id": secrets.token_hex(16), "thread": thread_id, "turn": turn_id, "operation": plan["operation"],
+                    "action": "aran", "state": "proposed", "event": threading.Event(), "plan": plan,
+                    "expires": time.monotonic() + ACTION_APPROVAL_SECONDS}
+        busy, repeated = self._reserve_proposal(proposal)
+        if busy or repeated:
+            self._aran_reply(request_id, plan["operation"], {"ok": False, "queued": False,
+                            "state": "busy" if busy else "refused", "error": {
+                                "code": "busy" if busy else "invalid_arguments",
+                                "message": "another proposal is pending" if busy else "only one of these proposals per turn"}}, key)
+            return
+        with self.state_lock:
+            self.proposed_turns.add((thread_id, turn_id, plan["operation"]))
+        label, impact = self._aran_card(plan)
+        expires_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + ACTION_APPROVAL_SECONDS))
+        # proposalId is 32 hex; sanitize() would redact it and the client could not approve.
+        self._to_client(encode({"method": "ddistro/action/proposed", "params": {
+            "proposalId": proposal["id"], "threadId": thread_id, "turnId": turn_id, "action": "aran",
+            "label": label, "impact": impact, "reason": sanitize(plan["reason"]), "expiresAt": expires_at,
+            "change": {"method": plan["method"], "path": plan["path"], "body": plan["body"]}}}))
+        go, state = self._await_decision(proposal)
+        if not go:
+            self._aran_reply(request_id, plan["operation"], {"ok": False, "queued": False, "state": state, "error": {
+                "code": state, "message": "nothing was queued"}}, key)
+            return
+        try:
+            result = self._aran_result(plan, approved=True)
+        finally:
+            with self.state_lock:
+                proposal["state"] = "finished"
+        self._to_client(encode({"method": "ddistro/action/updated", "params": {
+            "proposalId": proposal["id"], "threadId": thread_id, "action": "aran", "state": result["state"]}}))
+        self._aran_reply(request_id, plan["operation"], result, key)
+
+    def _aran_result(self, plan, approved):
+        try:
+            data = self._aran_call(plan)
+        except AranFailure as exc:
+            return {"ok": False, "queued": False, "state": "unknown" if exc.unknown else "failed",
+                    "user_approved": approved, "error": {"code": exc.code, "message": exc.message}}
+        queued = plan["write"] and approved
+        if queued:
+            body = plan["body"]
+            fields = ("generation", "sequence", "stationId", "sectorId")
+            if plan["operation"] == "queue_dock":
+                expected = {(ship["requestId"], ship["shipId"]) for ship in body["ships"]}
+                rows = data.get("commands")
+                matched = isinstance(rows, list) and len(rows) == len(expected) and all(
+                    isinstance(row, dict) and all(row.get(field) == body[field] for field in fields)
+                    and isinstance(row.get("requestId"), str) and isinstance(row.get("shipId"), str)
+                    for row in rows
+                ) and {(row["requestId"], row["shipId"]) for row in rows} == expected
+            else:
+                fields = ("requestId", "generation", "sequence", "routeId", "revision", "shipId", "requestedCycles")
+                matched = all(data.get(field) == body[field] for field in fields)
+            if not matched:
+                return {"ok": False, "queued": False, "state": "unknown", "user_approved": approved,
+                        "error": {"code": "outcome_unknown",
+                                  "message": "ARAN did not return matching request IDs and targets. Check history before retrying."}}
+        document = {"ok": True, "queued": queued, "state": "queued" if queued else "read", "user_approved": approved,
+                    "data": data}
+        if queued:
+            document["note"] = "Queued on the ARAN server only. X3 was not flown and the order was not staged."
+        elif plan["operation"] == "dock_preview":
+            document["note"] = "Dock preview only. The server rolls this back; nothing was queued."
+        return document
 
     # ddistro_action
     def _cancel_proposals(self, thread_id, state):

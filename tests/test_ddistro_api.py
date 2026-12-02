@@ -249,7 +249,7 @@ class ExternalEngine(unittest.TestCase):
         # The id is a v4 UUID, which ddistro memory add --thread (THREAD_ID) accepts.
         self.assertTrue(agent.EXTERNAL_THREAD_PATTERN.match(started["threadId"]))
         self.assertTrue(re.match(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z", started["threadId"]))
-        self.assertEqual([tool["name"] for tool in started["tools"]], ["ddistro_read"])
+        self.assertEqual([tool["name"] for tool in started["tools"]], ["ddistro_read", "ddistro_aran"])
         self.assertEqual(started["tools"][0]["inputSchema"], agent.TOOL_SPEC["inputSchema"])
         result = self.reply(self.call(started["threadId"], turn))["result"]
         self.assertTrue(result["success"])
@@ -446,7 +446,7 @@ class OpenRouterEngine(unittest.TestCase):
         self.assertEqual(deltas, "All services passed.")
         first = self.bodies[0]
         self.assertEqual((first["model"], first["messages"][0]["role"]), ("openai/gpt-6.1-sol", "system"))
-        self.assertEqual([t["function"]["name"] for t in first["tools"]], ["ddistro_read"])
+        self.assertEqual([t["function"]["name"] for t in first["tools"]], ["ddistro_read", "ddistro_aran"])
         self.assertEqual(first["tools"][0]["function"]["parameters"], agent.TOOL_SPEC["inputSchema"])
         self.assertNotIn("models", first)  # never a fallback list
         self.assertEqual(self.secrets, [SECRET, SECRET])
