@@ -539,15 +539,33 @@ operations apply --receipt ID --plan-sha256 HASH [--task UUID --thread ID]      
   - Both run the trusted `ddistro_server` with exactly `<verb> <product> --branch <choice>`. The
     branch must be one the product lists (default `main`).
   - `--force`, `repair` and `uninstall` are never used.
-- `start` and `stop` are not operations. PostgreSQL and every component (TTS, STT, LLM, MCP and
-  others) are `unsupported`. `operations targets` and `capabilities.service_operations` list each
-  unsupported verb and target with its reason.
+- Shipped TTS/STT components `xtts`, `chatterbox`, `pockettts`, `audiocpp`, `omnivoice`,
+  `pipertts`, `parakeet`, `localwhisper`: `start`, `stop` and `restart`, no `--branch`.
+  - `start` needs the component `stopped`: its start script exists and nothing listens on its port.
+    It runs exactly `runuser -u dwemer -- /bin/bash <folder>/<start script>`, the script
+    DwemerDistro runs at startup. The script must resolve inside the component folder.
+  - `stop` needs it `running`. It signals only dwemer-owned processes that listen on the
+    component's port and work in its folder, plus their dwemer-owned children: SIGTERM, then
+    SIGKILL after 20 seconds.
+  - `restart` is `stop` (when running) then `start`, and needs the start script.
+  - The port comes from the component's port file (`.dwemerdistro-port`, or `server.json` for
+    audio.cpp), else `/etc/dwemerdistro_services.conf`, else the default, as `health` reads it.
+  - `start` is `verified` only by a new listener from the component folder and its port answering
+    within 240 seconds. `stop` is `verified` only when those processes are gone. No health check.
+  - Both take the maintenance lock and run only in the distro's own namespaces, as root.
+  - `higgs` (its `service.sh` must run as root but belongs to dwemer), `melotts` and `mimic3` are
+    listed in `unsupported.components` with the reason.
+- `start` and `stop` are not offered for Apache or the servers. PostgreSQL and LLM, MCP and other
+  components are `unsupported`. `operations targets` and `capabilities.service_operations` list
+  each unsupported verb and target with its reason. Component targets also report `state`
+  (`running`, `stopped`, `port_in_use`, `not_enabled`, `not_installed`, `unknown`) and `port`.
 
 `preview` changes nothing. It saves a root-private receipt that expires after 120 seconds and
 holds:
 
 - at most 8 plain summary lines
-- the captured baseline: Apache's process, or the server's state, branch and commit
+- the captured baseline: Apache's process, the component's state, port and listener processes, or
+  the server's state, branch and commit
 - the helper's sha256
 - `plan_sha256`
 

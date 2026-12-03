@@ -398,6 +398,16 @@ fi
 if [ "${DDISTRO_KEYS_IMAGE_BUILD:-}" != 1 ] && ! /usr/local/bin/ddistro_keys prepare-legacy >/dev/null; then
     printf "${YELLOW}[WARNING] Shared API Keys setup is not ready. Existing keys are preserved; update CHIM 4 and the server adapters, then retry Update Distro.${NC}\n"
 fi
+# CHIM 4 (chevo) uses the local Assistant API as a web client (ASSISTANT_API.md "Web operations"). Provision its
+# token once when chevo is installed; an existing token file is never rotated here, and images never get one.
+CHEVO_ASSISTANT_TOKEN=/etc/dwemerdistro/assistant-clients/chevo.token
+if [ "${DDISTRO_KEYS_IMAGE_BUILD:-}" != 1 ] && [ -d /opt/chevo ] && id -u www-data >/dev/null 2>&1 \
+    && [ ! -e "$CHEVO_ASSISTANT_TOKEN" ] && [ ! -L "$CHEVO_ASSISTANT_TOKEN" ]; then
+    CURRENT_STEP="provisioning the CHIM 4 Assistant client"
+    if ! /usr/local/bin/ddistro_api register chevo --kind web --token-file "$CHEVO_ASSISTANT_TOKEN" --group www-data >/dev/null 2>&1 7<&-; then
+        printf "${YELLOW}[WARNING] CHIM 4 could not be registered with the local Assistant API. Distro operations from CHIM 4 stay unavailable; retry Update Distro.${NC}\n"
+    fi
+fi
 # Shared key references resolve at request time; do not synchronize legacy copies.
 # Do not report a successful Assistant upgrade with a skipped or failed isolation check.
 if ! /usr/local/bin/ddistro --json agent probe 7<&- | /usr/bin/python3 -c '
