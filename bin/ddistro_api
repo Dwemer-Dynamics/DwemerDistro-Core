@@ -5,6 +5,7 @@ import collections
 import contextlib
 import hashlib
 import fcntl
+import grp
 import http.client
 import http.server
 import importlib.machinery
@@ -49,6 +50,34 @@ TERMINAL = ("completed", "failed", "cancelled", "outcome_unknown")
 EXTERNAL_ENGINE_REVISION = 2
 EXTERNAL_TURN_START = "ddistro/external/turn/start"
 EXTERNAL_SILENCE = 60
+# Web clients (register --kind web, ASSISTANT_API.md "Web operations") also get the typed distro operations: Core's
+# trusted `ddistro operations targets|preview|apply`, run exactly as the broker runs ddistro (run_ddistro). The client
+# shows the preview summary to its user and applies only that receipt and plan hash. No model runs for this path.
+CLIENT_KINDS = ("chat", "web")
+OPERATIONS_REVISION = 1
+WEB_TARGET = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
+WEB_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
+WEB_RECEIPT = re.compile(r"^[0-9a-f]{32}\Z")
+WEB_HASH = re.compile(r"^[0-9a-f]{64}\Z")
+# Web verbs: apache restart, server update (never install, repair, uninstall or --force), component start/stop/restart.
+WEB_VERBS = ("restart", "update", "start", "stop")
+WEB_BODY = 4096
+WEB_APPLY_WAIT = 45  # past this an apply answers executing; the same apply later returns the recorded outcome
+WEB_APPLY_KEEP = 32
+# ddistro operations apply refusals raised before anything ran (the broker's SERVICE_NOT_RUN_CODES).
+WEB_NOT_RUN = ("helper_untrusted", "helper_unavailable", "unsafe_path", "permission_denied", "unsupported",
+               "invalid_argument", "not_found", "refused", "start_failed")
+WEB_APPLY_STATES = ("verified", "unverified", "failed", "busy", "stale", "expired", "not_executed", "executing")
+WEB_ERRORS = {
+    "unsupported": (422, "That operation is not offered."),
+    "invalid_arguments": (400, "The operation request is invalid."),
+    "busy": (409, "Another distro operation is running. Try again when it finishes."),
+    "refused": (409, "That operation does not apply to the current state."),
+    "helper_unavailable": (503, "The distro operation helper is unavailable."),
+}
+# Web client token files live only here (root:group 0750), one <name>.token each (root:group 0640).
+TOKEN_DIR = "/etc/dwemerdistro/assistant-clients"
+TOKEN_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}\.token\Z")
 
 
 class ApiError(Exception):
@@ -97,6 +126,8 @@ class Store:
             idem TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '',
             UNIQUE(client,idem));
         """)
+        if "kind" not in {row["name"] for row in self.db.execute("PRAGMA table_info(clients)").fetchall()}:
+            self.db.execute("ALTER TABLE clients ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'")
         self.db.commit()
 
     def rows(self, sql, args=()):
@@ -283,6 +314,7 @@ class App:
         self.current = None
         self.queue = collections.deque()
         self.stopping = False
+        self.web_applies = collections.OrderedDict()
 
     def reap_idle(self):
         while True:
@@ -474,10 +506,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not auth.startswith("Bearer ") or len(auth) > 128:
             raise ApiError(401, "unauthorized")
         digest = hashlib.sha256(auth[7:].encode()).hexdigest()
-        rows = self.server.app.store.rows("SELECT id FROM clients WHERE digest=?", (digest,))
+        rows = self.server.app.store.rows("SELECT id, kind FROM clients WHERE digest=?", (digest,))
         if not rows:
             raise ApiError(401, "unauthorized")
-        return rows[0]["id"], "game"
+        # A web client is a chat client that may also use the typed operations; its conversations are game tasks.
+        return rows[0]["id"], "web" if rows[0]["kind"] == "web" else "game"
 
     def reply(self, status, document):
         data = json.dumps(document, ensure_ascii=True).encode()
@@ -505,7 +538,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 limit = MAX_BODY if kind == "launcher" else 65536
                 if not raw.isdigit() or not 0 < int(raw) <= limit:
                     raise ApiError(413, "body_limit")
-                body = json.loads(self.rfile.read(int(raw)))
+                text = self.rfile.read(int(raw))
+                if self.path.startswith("/v1/operations"):
+                    # Typed operations take strict JSON only: no duplicate keys, NaN or Infinity.
+                    body = json.loads(text, object_pairs_hook=strict_object, parse_constant=refuse_constant)
+                else:
+                    body = json.loads(text)
                 if not isinstance(body, dict):
                     raise ApiError(400, "invalid_body")
             result = self.route(method, self.path.split("?", 1)[0], body, client, kind)
@@ -538,6 +576,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 os._exit(0)
             threading.Timer(0.2, stop).start()
             return {"stopping": True}
+        if path.startswith("/v1/operations"):
+            if kind != "web":
+                raise ApiError(403, "permission_denied")
+            return web_operation(app, method, path, body, client)
+        if path == "/v1/capabilities" and method == "GET" and kind == "web":
+            return {"version": API_VERSION, "client": client, "kind": "web", "permissions": ["chat", "operations"],
+                    "operations": {"revision": OPERATIONS_REVISION}, "game_actions": False,
+                    "max_sessions": MAX_SESSIONS, "max_queue": MAX_QUEUE}
+        if kind == "web":
+            kind = "game"
         if path == "/v1/capabilities" and method == "GET":
             result = {"version": API_VERSION, "client": client, "kind": kind, "permissions":
                 ["chat", "maintenance", "approvals", "launcher_memory"] if kind == "launcher" else ["chat"],
@@ -721,6 +769,209 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
 
 
+def strict_object(pairs):
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def refuse_constant(value):
+    raise ValueError("non-finite number")
+
+
+class WebError(Exception):
+    def __init__(self, code, reason=None):
+        self.code, self.reason = code, reason
+
+
+def web_binding(client):
+    """The fixed task/thread a web client's receipts are bound to: another client cannot apply them."""
+    digest = hashlib.sha256(("ddistro-web-client:" + client).encode()).hexdigest()
+    return str(uuid.UUID(digest[:32], version=4)), "web-" + client
+
+
+def web_run(app, argv):
+    """ddistro --json with exactly argv, through the broker's own runner (trusted root-owned file, fixed PATH, no
+    stdin, time bound, 1 MiB, envelope checks). Returns (ok, data_or_error); never raises for helper failures."""
+    try:
+        return app.agent.run_ddistro(argv)
+    except (OSError, ValueError):
+        return False, {"code": "helper_unavailable", "message": ""}
+
+
+def web_lines(value, limit=8):
+    if not isinstance(value, list):
+        return []
+    return [str(line)[:300] for line in value if isinstance(line, str)][:limit]
+
+
+def web_targets(app):
+    ok, data = web_run(app, ["operations", "targets"])
+    if not ok or not isinstance(data.get("targets"), list):
+        raise WebError("helper_unavailable")
+    targets = []
+    for item in data["targets"][:64]:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not WEB_TARGET.match(item["id"]):
+            continue
+        kinds = {"service": "apache", "server": "server", "component": "component"}
+        kind = kinds.get(item.get("kind"))
+        if kind is None or (kind == "apache" and item["id"] != "apache"):
+            continue
+        verbs = [verb for verb in item.get("verbs") or [] if verb in WEB_VERBS]
+        if not verbs:
+            continue
+        entry = {"id": item["id"], "label": str(item.get("label", item["id"]))[:80], "kind": kind, "verbs": verbs,
+                 "impact": str(item.get("impact", ""))[:300]}
+        if isinstance(item.get("state"), str):
+            entry["state"] = item["state"][:32]
+        if kind == "server" and isinstance(item.get("branches"), list):
+            entry["branches"] = [b for b in item["branches"] if isinstance(b, str) and WEB_BRANCH.match(b)][:8]
+            entry["default_branch"] = "main"
+        if kind == "component" and isinstance(item.get("role"), str):
+            entry["role"] = item["role"][:16]
+        targets.append(entry)
+    unsupported = []
+    raw = data.get("unsupported") if isinstance(data.get("unsupported"), dict) else {}
+    for group in ("targets", "components"):
+        for name, reason in (raw.get(group) or {}).items():
+            if isinstance(name, str) and isinstance(reason, str) and WEB_TARGET.match(name):
+                unsupported.append({"id": name, "reason": reason[:300]})
+    return {"targets": targets, "unsupported": unsupported}
+
+
+def web_preview(app, body, client):
+    if not set(body) <= {"target", "verb", "branch"} or not {"target", "verb"} <= set(body):
+        raise WebError("invalid_arguments")
+    target, verb, branch = body["target"], body["verb"], body.get("branch")
+    if not isinstance(target, str) or not WEB_TARGET.match(target) or not isinstance(verb, str) or len(verb) > 16:
+        raise WebError("invalid_arguments")
+    if branch is not None and (not isinstance(branch, str) or not WEB_BRANCH.match(branch) or ".." in branch):
+        raise WebError("invalid_arguments")
+    if verb not in WEB_VERBS:
+        raise WebError("unsupported", "verb_not_offered")
+    task, thread = web_binding(client)
+    argv = ["operations", "preview", "--target", target, "--verb", verb] + (
+        ["--branch", branch] if branch is not None else []) + ["--task", task, "--thread", thread]
+    ok, data = web_run(app, argv)
+    if not ok:
+        raise web_failure(data)
+    receipt, digest = data.get("receipt_id"), data.get("plan_sha256")
+    summary = web_lines(data.get("summary"))
+    if (data.get("state") != "previewed" or data.get("target") != target or data.get("verb") != verb
+            or data.get("task_id") != task or data.get("thread_id") != thread or data.get("executed") is not None
+            or not isinstance(receipt, str) or not WEB_RECEIPT.match(receipt)
+            or not isinstance(digest, str) or not WEB_HASH.match(digest) or not summary
+            or not isinstance(data.get("expires_at"), str)):
+        raise WebError("helper_unavailable", "unexpected_preview")
+    return {"receipt": receipt, "plan_sha256": digest, "summary": summary, "expires_at": data["expires_at"][:32],
+            "impact": str(data.get("impact", ""))[:300]}
+
+
+def web_failure(error):
+    """A generic web error for a ddistro refusal: its code-owned reason only, never its message or paths."""
+    code = error.get("code") if isinstance(error, dict) else None
+    details = error.get("details") if isinstance(error, dict) and isinstance(error.get("details"), dict) else {}
+    reason = details.get("reason") if isinstance(details.get("reason"), str) else None
+    mapped = {"unsupported": "unsupported", "busy": "busy", "invalid_argument": "invalid_arguments",
+              "refused": "refused", "not_found": "refused", "expired": "refused"}.get(code, "helper_unavailable")
+    return WebError(mapped, reason if reason and WEB_TARGET.match(reason) else None)
+
+
+def web_checks(result):
+    checks = result.get("checks") if isinstance(result, dict) else None
+    if not isinstance(checks, list):
+        return []
+    return [{"id": str(c.get("id"))[:64], "result": c.get("result") if c.get("result") in ("passed", "failed")
+             else "unknown", "detail": str(c.get("detail") or "")[:200]} for c in checks[:16] if isinstance(c, dict)]
+
+
+def web_outcome(ok, data, receipt, digest, client):
+    """The contract's apply document, read from ddistro's own receipt and never guessed from an exit code."""
+    task, thread = web_binding(client)
+    if not ok:
+        code = data.get("code") if isinstance(data, dict) else None
+        if code == "busy":
+            return {"state": "busy", "verified": False, "summary": ["Another distro operation is running; nothing ran."],
+                    "checks": []}
+        if code in WEB_NOT_RUN:
+            return {"state": "not_executed", "verified": False, "summary": ["Nothing ran."], "checks": []}
+        return {"state": "unverified", "verified": False, "checks": [],
+                "summary": ["The operation did not report back in time; its outcome is unknown. Check the target's "
+                            "state before trying again."]}
+    if (not isinstance(data, dict) or data.get("receipt_id") != receipt or data.get("plan_sha256") != digest
+            or data.get("task_id") != task or data.get("thread_id") != thread):
+        return {"state": "unverified", "verified": False, "checks": [], "summary": ["The outcome could not be confirmed."]}
+    state = data.get("state")
+    if state == "unknown" or state not in WEB_APPLY_STATES:
+        state = "unverified"
+    checks = web_checks(data.get("result"))
+    verified = (state == "verified" and data.get("verified") is True and data.get("executed") is True and bool(checks)
+                and all(check["result"] == "passed" for check in checks))
+    if state == "verified" and not verified:
+        state = "unverified"
+    return {"state": state, "verified": verified, "summary": web_lines(data.get("summary")), "checks": checks}
+
+
+def web_apply(app, body, client):
+    if set(body) != {"receipt", "plan_sha256"} or not isinstance(body["receipt"], str) \
+            or not WEB_RECEIPT.match(body["receipt"]) or not isinstance(body["plan_sha256"], str) \
+            or not WEB_HASH.match(body["plan_sha256"]):
+        raise WebError("invalid_arguments")
+    receipt, digest = body["receipt"], body["plan_sha256"]
+    with app.lock:
+        entry = app.web_applies.get(receipt)
+        if entry is not None and (entry["client"] != client or entry["digest"] != digest):
+            return {"state": "not_executed", "verified": False, "summary": ["This confirmation does not match; nothing ran."],
+                    "checks": []}
+        if entry is None:
+            if any(not other["done"].is_set() for other in app.web_applies.values()):
+                return {"state": "busy", "verified": False, "checks": [],
+                        "summary": ["Another distro operation is running; nothing ran."]}
+            entry = {"client": client, "digest": digest, "done": threading.Event(), "result": None}
+            app.web_applies[receipt] = entry
+            finished = [key for key, value in app.web_applies.items() if value["done"].is_set()]
+            for key in finished[:max(0, len(app.web_applies) - WEB_APPLY_KEEP)]:
+                del app.web_applies[key]
+            task, thread = web_binding(client)
+            argv = ["operations", "apply", "--receipt", receipt, "--plan-sha256", digest, "--task", task, "--thread", thread]
+
+            def run():
+                try:
+                    ok, data = web_run(app, argv)
+                    entry["result"] = web_outcome(ok, data, receipt, digest, client)
+                except Exception:
+                    entry["result"] = {"state": "unverified", "verified": False, "checks": [],
+                                       "summary": ["The outcome could not be confirmed."]}
+                finally:
+                    entry["done"].set()
+            # Not tied to the HTTP request: once applied the operation is never cancelled or retried by the API.
+            threading.Thread(target=run, daemon=True).start()
+    if entry["done"].wait(WEB_APPLY_WAIT):
+        return entry["result"]
+    return {"state": "executing", "verified": False, "checks": [],
+            "summary": ["Still running. Apply the same receipt again to read its outcome."]}
+
+
+def web_operation(app, method, path, body, client):
+    try:
+        if path == "/v1/operations/targets" and method == "GET":
+            return web_targets(app)
+        if path in ("/v1/operations/preview", "/v1/operations/apply") and method == "POST":
+            if len(json.dumps(body)) > WEB_BODY:
+                raise WebError("invalid_arguments")
+            if path.endswith("/preview"):
+                return web_preview(app, body, client)
+            return web_apply(app, body, client)
+    except WebError as error:
+        status, message = WEB_ERRORS[error.code]
+        document = {"code": error.code, "message": message}
+        if error.reason:
+            document["reason"] = error.reason
+        raise ApiError(status, document)
+    raise ApiError(404, "not_found")
+
+
 class UnixConnection(http.client.HTTPConnection):
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -901,6 +1152,75 @@ def serve():
     public.serve_forever()
 
 
+def token_parent(group):
+    """TOKEN_DIR, owner:group 0750 (owner is root: register runs only as root), created when missing. Its parent
+    (created 0755 when missing) must be an owner-owned folder only the owner can change and others can traverse; an
+    existing parent is never re-permissioned. Returns a descriptor for TOKEN_DIR opened without following a link."""
+    owner, above = os.geteuid(), os.path.dirname(TOKEN_DIR)
+    if not os.path.lexists(above):
+        os.mkdir(above, 0o755)
+        os.chmod(above, 0o755)
+    info = os.lstat(above)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or info.st_mode & 0o022 or not info.st_mode & 0o001:
+        raise ApiError(503, "token_folder_untrusted")
+    if not os.path.lexists(TOKEN_DIR):
+        os.mkdir(TOKEN_DIR, 0o750)
+    fd = os.open(TOKEN_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    if os.fstat(fd).st_uid != owner:
+        os.close(fd)
+        raise ApiError(503, "token_folder_untrusted")
+    os.fchown(fd, owner, group)
+    os.fchmod(fd, 0o750)
+    return fd
+
+
+def register_web(store, client, token_file, group_name):
+    """Provision (or rotate) a web client: the token goes only into token_file, root:group 0640, written atomically."""
+    if (not isinstance(token_file, str) or os.path.dirname(token_file) != TOKEN_DIR
+            or not TOKEN_NAME.match(os.path.basename(token_file))):
+        raise ApiError(400, "invalid_token_file")
+    try:
+        group = grp.getgrnam(group_name or "").gr_gid
+    except KeyError:
+        raise ApiError(400, "invalid_group")
+    existing = store.rows("SELECT kind FROM clients WHERE id=?", (client,))
+    if existing and existing[0]["kind"] != "web":
+        raise ApiError(409, "client_exists_revoke_first")
+    if not existing and len(store.rows("SELECT id FROM clients")) >= 32:
+        raise ApiError(429, "client_limit")
+    try:
+        folder = token_parent(group)
+    except OSError:
+        raise ApiError(503, "token_folder_untrusted")
+    name = os.path.basename(token_file)
+    temp = ".%s.%s.tmp" % (name, secrets.token_hex(8))
+    token = secrets.token_urlsafe(32)
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=folder)
+        try:
+            os.fchown(fd, os.geteuid(), group)
+            os.fchmod(fd, 0o640)
+            os.write(fd, token.encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        if existing:
+            store.write("UPDATE clients SET digest=?, kind='web' WHERE id=?", (digest, client))
+        else:
+            store.write("INSERT INTO clients(id, digest, kind) VALUES(?,?,'web')", (client, digest))
+        os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
+        os.fsync(folder)
+    except OSError:
+        raise ApiError(503, "token_write_failed")
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp, dir_fd=folder)
+        os.close(folder)
+    print(json.dumps({"client": client, "kind": "web", "token_file": token_file, "rotated": bool(existing),
+                      "permissions": ["chat", "operations"]}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="command", required=True)
@@ -910,8 +1230,12 @@ def main():
     update = subs.add_parser("maintenance", help="root: safely drain, update, probe and reconnect")
     update.add_argument("argv", nargs=argparse.REMAINDER)
     subs.add_parser("protocol")
-    register = subs.add_parser("register", help="root: provision a chat-only game client, token printed once")
+    register = subs.add_parser("register", help="root: provision a chat-only game client, token printed once; "
+                                                "--kind web writes it to --token-file for --group instead")
     register.add_argument("client")
+    register.add_argument("--kind", choices=CLIENT_KINDS, default="chat")
+    register.add_argument("--token-file")
+    register.add_argument("--group")
     revoke = subs.add_parser("revoke")
     revoke.add_argument("client")
     relay = subs.add_parser("bridge", help="root: trusted Launcher JSONL compatibility relay")
@@ -939,13 +1263,17 @@ def main():
             raise ApiError(400, "invalid_client")
         # Registration/revocation is a root-local administrative operation, never an HTTP capability.
         store = Store()
-        if args.command == "register":
+        if args.command == "register" and args.kind == "web":
+            register_web(store, args.client, args.token_file, args.group)
+        elif args.command == "register":
+            if args.token_file is not None or args.group is not None:
+                raise ApiError(400, "token_file_requires_kind_web")
             if store.rows("SELECT id FROM clients WHERE id=?", (args.client,)):
                 raise ApiError(409, "client_exists_revoke_first")
             if len(store.rows("SELECT id FROM clients")) >= 32:
                 raise ApiError(429, "client_limit")
             token = secrets.token_urlsafe(32)
-            store.write("INSERT INTO clients VALUES(?,?)", (args.client, hashlib.sha256(token.encode()).hexdigest()))
+            store.write("INSERT INTO clients(id, digest) VALUES(?,?)", (args.client, hashlib.sha256(token.encode()).hexdigest()))
             print(json.dumps({"client": args.client, "token": token, "permissions": ["chat"]}))
         else:
             store.write("DELETE FROM clients WHERE id=?", (args.client,))
