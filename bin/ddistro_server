@@ -1378,7 +1378,8 @@ uninstall_product() {
     if [ "$PRODUCT" = lorkhan ]; then
         info 'LORKHAN was disabled. Source, runtime, database, credentials, voices and playthroughs were retained. Use Repair to reactivate.'
     elif [ "$PRODUCT" = reign ]; then
-        rm -f /var/www/html/ReignServer/runtime/current
+        # current/ is a copy of a retained version; the retained versions stay.
+        rm -rf -- /var/www/html/ReignServer/runtime/current /var/www/html/ReignServer/runtime/current-version
         info "Reign checkout, database, campaigns, credentials, portraits and previous runtimes were retained. Use Repair to reactivate."
     else
         drop_product_database

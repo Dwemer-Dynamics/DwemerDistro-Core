@@ -666,7 +666,8 @@ if [ -x "$SERVER_MANAGER" ]; then
     "$SERVER_MANAGER" startup lorkhan || echo "WARNING: LORKHAN worker failed to start; check its log."
 fi
 
-if [ -x /var/www/html/ReignServer/runtime/current/ReignBetaServer ]; then
+# Uninstall removes current/, so only an activated runtime is started.
+if [ -x /var/www/html/ReignServer/runtime/current/ReignServer ] || [ -x /var/www/html/ReignServer/runtime/current/ReignBetaServer ]; then
     /usr/local/bin/ddistro_reign start || echo "WARNING: Reign failed to start; check its log."
 fi
 
