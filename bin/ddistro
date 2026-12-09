@@ -6,6 +6,7 @@ authorization boundary: it runs with the caller's privileges, never elevates, an
 only the trusted root-owned helpers below, always with explicit argument vectors.
 """
 import calendar
+import contextlib
 import errno
 import fcntl
 import grp
@@ -540,6 +541,9 @@ def cmd_capabilities(opts, ctx):
                      "exec": exec_ok,
                      # operations targets/preview/apply: the code-owned matrix in service_operations.
                      "service_operations": True,
+                     # ddistro_api serves operations targets/preview/apply to clients registered with --kind web
+                     # (ASSISTANT_API.md "Web operations"); the matrix includes TTS/STT component start/stop/restart.
+                     "assistant_web_operations": True,
                      # Every trusted helper is installed and agent status reports a passing probe; the reason is in
                      # assistant_foundations. False keeps a client on its earlier tool revision.
                      "assistant_foundations": foundations,
@@ -631,7 +635,11 @@ def cmd_capabilities(opts, ctx):
                                "unsupported": {"verbs": OPERATION_UNSUPPORTED_VERBS,
                                                "targets": OPERATION_UNSUPPORTED_TARGETS},
                                "verification": OPERATION_VERIFICATION,
-                               "receipts": {"max": OPERATION_RECEIPTS_MAX, "days": OPERATION_RECEIPT_DAYS}},
+                               "receipts": {"max": OPERATION_RECEIPTS_MAX, "days": OPERATION_RECEIPT_DAYS},
+                               "components": {"verbs": list(COMPONENT_VERBS), "ids": list(COMPONENT_OPERATIONS),
+                                              "unsupported": COMPONENT_UNSUPPORTED, "account": COMPONENT_ACCOUNT,
+                                              "start_seconds": COMPONENT_START_SECONDS,
+                                              "stop_seconds": COMPONENT_STOP_SECONDS + COMPONENT_KILL_SECONDS}},
         "model_settings": {"products": ["herika"], "setting": "profile_role_connector",
                            "roles": [role for role, _ in MODELS_ROLES], "writes": ["core_profiles.<role field>"],
                            "concurrency": "row_version_compare_and_swap", "preview_seconds": MODEL_PREVIEW_SECONDS,
@@ -4920,25 +4928,325 @@ OPERATION_VERB = re.compile(r"^[a-z][a-z-]{0,15}\Z")
 OPERATION_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
 OPERATION_COMMIT = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 OPERATION_HELPER_BYTES = 4 * 1024 * 1024
-OPERATION_VERBS = dict({"apache": ("restart",)}, **{product: ("install", "update") for product in PRODUCTS})
+# Shipped TTS/STT components: catalog id -> (label, role, folder, start script in that folder, port). The port is
+# (services.conf key or None, default, dwemer-owned port file or None); a .json port file is a JSON config whose "port"
+# is used. start runs exactly `runuser -u dwemer -- /bin/bash <folder>/<script>`, the script start_env runs as dwemer;
+# stop signals only dwemer-owned processes listening on that port whose working folder is the component folder, and
+# their dwemer-owned children. Nothing from a request becomes a path, argument, environment or signal target.
+COMPONENT_OPERATIONS = {
+    "xtts": ("Dwemer Distro XTTS", "tts", "/home/dwemer/xtts-api-server", "start.sh", ("XTTS_PORT", 8020, None)),
+    "chatterbox": ("Chatterbox", "tts", "/home/dwemer/chatterbox", "start.sh",
+                   (None, 8020, "/home/dwemer/chatterbox/.dwemerdistro-port")),
+    "pockettts": ("Pocket-TTS (CPU / Python)", "tts", "/home/dwemer/pocket-tts", "start.sh",
+                  (None, 8020, "/home/dwemer/pocket-tts/.dwemerdistro-port")),
+    "audiocpp": ("Pocket-TTS (GPU / audio.cpp)", "tts", "/home/dwemer/audio.cpp", "start.sh",
+                 ("POCKETTTS_AUDIOCPP_PORT", 8086, "/home/dwemer/audio.cpp/server.json")),
+    "omnivoice": ("Multilingual OmniVoice TTS", "tts", "/home/dwemer/omnivoice-tts", "start-gpu.sh",
+                  ("OMNIVOICE_PORT", 8021, None)),
+    "pipertts": ("Piper-TTS", "tts", "/home/dwemer/piper", "start.sh", ("PIPERTTS_PORT", 5000, None)),
+    "parakeet": ("Parakeet STT", "stt", "/home/dwemer/parakeet-api-server", "start.sh", ("PARAKEET_PORT", 8022, None)),
+    "localwhisper": ("LocalWhisper", "stt", "/home/dwemer/remote-faster-whisper", "start.sh",
+                     ("LOCALWHISPER_PORT", 9876, None)),
+}
+# TTS/STT components in the catalog without a safe code-owned start and stop; listed by operations targets.
+COMPONENT_UNSUPPORTED = {
+    "higgs": "its own service.sh must run as root but belongs to the dwemer account, so Core does not run it for a "
+             "request; use the DwemerDistro launcher",
+    "melotts": "legacy unlisted component; its auto-reloading server runs a separate reloader process",
+    "mimic3": "legacy unlisted component without a fixed start script",
+}
+COMPONENT_ACCOUNT = "dwemer"
+COMPONENT_RUNUSER = "/usr/sbin/runuser"
+COMPONENT_SCRIPT_TIMEOUT = 60
+COMPONENT_START_SECONDS = 240  # model loading; restart = stop (<= 25 s) + script + this, inside the broker's 600 s
+COMPONENT_STOP_SECONDS = 20
+COMPONENT_KILL_SECONDS = 5
+COMPONENT_CONFIG_BYTES = 64 * 1024
+COMPONENT_VERBS = ("start", "stop", "restart")
+OPERATION_VERBS = dict({"apache": ("restart",)}, **{product: ("install", "update") for product in PRODUCTS},
+                       **{component: COMPONENT_VERBS for component in COMPONENT_OPERATIONS})
 OPERATION_STATES = ("previewed", "executing", "verified", "unverified", "failed", "busy", "not_executed", "stale",
                     "expired", "unknown")
 OPERATION_UNSUPPORTED_VERBS = {
-    "start": "not a typed operation; Apache and the servers start with DwemerDistro",
-    "stop": "not a typed operation; stopping a shared service affects every server",
+    "start": "offered only for shipped TTS/STT components; Apache and the servers start with DwemerDistro",
+    "stop": "offered only for shipped TTS/STT components; stopping a shared service affects every server",
     "repair": "not offered to the Assistant: repair can reinstall over a partial install",
     "uninstall": "never offered to the Assistant: it deletes the server and its database",
     "force": "never offered: --force discards local edits to tracked server files",
 }
 OPERATION_UNSUPPORTED_TARGETS = {
     "postgresql": "restarting PostgreSQL drops every database session of every server",
-    "components": "TTS, STT, LLM, MCP and other components have no code-owned operation; they are unsupported",
+    "components": "name one component id from operations targets; only shipped TTS/STT components have start, stop "
+                  "and restart, and LLM, MCP and other components have no code-owned operation",
 }
 OPERATION_VERIFICATION = {"restart": "new_process_and_ports", "install": "git_identity", "update": "git_identity",
+                          "start": "component_listener_and_port", "stop": "component_processes_gone",
                           "health": "not_checked"}
 OPERATION_RECEIPT_KEYS = {"schema", "id", "kind", "target", "verb", "branch", "resolved_branch", "created_at",
                           "expires_at", "task_id", "thread_id", "baseline", "helper", "summary", "plan_sha256", "state",
                           "executed", "verified", "result"}
+
+
+def component_account():
+    try:
+        return pwd.getpwnam(COMPONENT_ACCOUNT).pw_uid
+    except KeyError:
+        raise CliError("unsupported", "The dwemer account does not exist; no component can be operated.",
+                       {"reason": "account_missing"})
+
+
+def component_port(component_id):
+    """(port, source) the component listens on, read as start_env and the health check do; never sourced."""
+    key, port, port_file = COMPONENT_OPERATIONS[component_id][4]
+    source = "default"
+    conf = health_services_conf()
+    if key and key in conf:
+        port, source = conf[key], HEALTH_SERVICES_CONF
+    if port_file:
+        text = health_read_small(port_file, health_owners(True), limit=COMPONENT_CONFIG_BYTES)
+        saved = None
+        if text is not None and port_file.endswith(".json"):
+            try:
+                value = json.loads(text, parse_constant=reject_constant).get("port")
+            except (ValueError, AttributeError):
+                value = None
+            saved = value if type(value) is int and 0 < value < 65536 else None
+        elif text is not None:
+            saved = health_port_value(text)
+        if saved:
+            port, source = saved, port_file
+    return port, source
+
+
+def component_inside(path, folder):
+    real = os.path.realpath(folder)
+    return path == real or path.startswith(real + "/")
+
+
+def component_script(component_id):
+    """The component's fixed start script when it exists and resolves to a regular file inside its folder, else None."""
+    folder, name = COMPONENT_OPERATIONS[component_id][2], COMPONENT_OPERATIONS[component_id][3]
+    script = folder + "/" + name
+    if not os.path.lexists(script):
+        return None
+    real = os.path.realpath(script)
+    return script if component_inside(real, folder) and os.path.isfile(real) else None
+
+
+def listening_inodes(port):
+    """Socket inodes listening on TCP port in this network namespace (IPv4 and IPv6)."""
+    inodes = set()
+    for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(name, encoding="ascii", errors="replace") as handle:
+                lines = handle.read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) >= 10 and fields[3] == "0A" and fields[1].rsplit(":", 1)[-1] == "%04X" % port:
+                inodes.add("socket:[%s]" % fields[9])
+    return inodes
+
+
+def socket_holders(inodes):
+    """Pids holding any of these sockets; processes whose descriptors cannot be read are skipped (root reads all)."""
+    holders = set()
+    if not inodes:
+        return holders
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            descriptors = os.listdir(f"/proc/{entry}/fd")
+        except OSError:
+            continue
+        for fd in descriptors:
+            try:
+                if os.readlink(f"/proc/{entry}/fd/{fd}") in inodes:
+                    holders.add(int(entry))
+                    break
+            except OSError:
+                continue
+    return holders
+
+
+def component_processes(component_id, port, uid):
+    """([[pid, start], ...] of dwemer-owned listeners on port working in the component folder, count of other holders)."""
+    folder = COMPONENT_OPERATIONS[component_id][2]
+    own, foreign = [], 0
+    for pid in sorted(socket_holders(listening_inodes(port))):
+        try:
+            owner, cwd = os.stat(f"/proc/{pid}").st_uid, os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            foreign += 1
+            continue
+        started = process_start(pid)
+        if owner == uid and component_inside(cwd, folder) and started:
+            own.append([pid, started])
+        else:
+            foreign += 1
+    return own, foreign
+
+
+def component_state(component_id):
+    """running, stopped, port_in_use, not_enabled, not_installed or unknown, with the evidence behind it."""
+    uid = component_account()
+    port, source = component_port(component_id)
+    folder = COMPONENT_OPERATIONS[component_id][2]
+    enabled = component_script(component_id) is not None
+    port_open = health_connect(port)[0]
+    own, foreign = component_processes(component_id, port, uid)
+    if own:
+        state = "running"
+    elif port_open:
+        # Without root the holder of a busy port cannot be identified, so nothing is claimed about it.
+        state = "port_in_use" if os.geteuid() == 0 else "unknown"
+    elif not os.path.isdir(folder):
+        state = "not_installed"
+    elif not enabled:
+        state = "not_enabled"
+    else:
+        state = "stopped"
+    return {"state": state, "port": port, "port_source": source, "enabled": enabled, "pids": own,
+            "other_holders": foreign}
+
+
+def component_impact(component_id):
+    label, role = COMPONENT_OPERATIONS[component_id][:2]
+    uses = "NPC voices (TTS)" if role == "tts" else "speech input (STT)"
+    return (f"{uses} that use {label} are unavailable until it runs again. Loading its model can take a minute or "
+            "more; no other component, server or database is touched.")
+
+
+def component_tree(roots, uid):
+    """[[pid, start], ...]: the given processes plus their dwemer-owned descendants, each named by pid and start time."""
+    children = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", encoding="ascii", errors="replace") as handle:
+                parent = int(handle.read().rsplit(")", 1)[1].split()[1])
+            if os.stat(f"/proc/{entry}").st_uid == uid:
+                children.setdefault(parent, []).append(int(entry))
+        except (OSError, IndexError, ValueError):
+            continue
+    found, queue = {}, [pid for pid, _ in roots]
+    known = {pid: started for pid, started in roots}
+    while queue and len(found) < 256:
+        pid = queue.pop()
+        started = known.get(pid) or process_start(pid)
+        if pid in found or not started or process_start(pid) != started:
+            continue
+        found[pid] = started
+        queue.extend(children.get(pid, []))
+    return [[pid, started] for pid, started in sorted(found.items())]
+
+
+def component_signal(processes, sig):
+    for pid, started in processes:
+        if process_start(pid) == started:  # never a recycled pid
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, sig)
+
+
+def component_alive(processes):
+    return [[pid, started] for pid, started in processes if process_start(pid) == started]
+
+
+def component_stop(processes, uid):
+    """SIGTERM the listeners and their dwemer-owned children, SIGKILL what is left after the grace; (gone, detail)."""
+    tree = component_tree(processes, uid)
+    component_signal(tree, signal.SIGTERM)
+    deadline = time.monotonic() + COMPONENT_STOP_SECONDS
+    while component_alive(tree) and time.monotonic() < deadline:
+        time.sleep(0.5)
+    killed = component_alive(tree)
+    if killed:
+        component_signal(killed, signal.SIGKILL)
+        deadline = time.monotonic() + COMPONENT_KILL_SECONDS
+        while component_alive(killed) and time.monotonic() < deadline:
+            time.sleep(0.2)
+    left = component_alive(tree)
+    detail = f"{len(tree)} process(es) signalled" + (f", {len(killed)} needed SIGKILL" if killed else "") + (
+        f", {len(left)} still running" if left else "")
+    return not left, detail
+
+
+def component_env():
+    return {"PATH": SAFE_PATH, "LANG": "C.UTF-8", "HOME": "/home/" + COMPONENT_ACCOUNT, "USER": COMPONENT_ACCOUNT,
+            "LOGNAME": COMPONENT_ACCOUNT, "SHELL": "/bin/bash"}
+
+
+def operation_run_component(receipt):
+    """(state, executed, result) for a component start, stop or restart, then fresh evidence of its listener."""
+    target, verb, baseline = receipt["target"], receipt["verb"], receipt["baseline"]
+    if any(result != "passed" for result in service_namespace(os.getpid()).values()):
+        return "not_executed", False, {"error": "unsupported", "reason": "not_distro_namespace"}
+    try:
+        uid = component_account()
+        lock = maintenance_exclusive_fd()
+    except CliError as error:
+        return ("busy" if error.code == "busy" else "not_executed"), False, {"error": error.code}
+    checks, tail, executed = [], [], False
+    try:
+        port = baseline["port"]
+        if verb in ("stop", "restart") and baseline["pids"]:
+            executed = True
+            gone, detail = component_stop(baseline["pids"], uid)
+            checks.append({"id": "stopped", "result": "passed" if gone else "failed", "detail": detail})
+            if not gone:
+                return "failed", True, {"checks": checks, "before": {"pids": baseline["pids"]}, "health": "not_checked"}
+        if verb in ("start", "restart"):
+            script = component_script(target)
+            if script is None:
+                checks.append({"id": "start_script", "result": "failed", "detail": "start script missing or outside its folder"})
+                return ("failed" if executed else "not_executed"), executed, {"checks": checks, "health": "not_checked"}
+            try:
+                code, out, err = run_helper(["-u", COMPONENT_ACCOUNT, "--", "/bin/bash", script], COMPONENT_SCRIPT_TIMEOUT,
+                                            OUTPUT_TAIL_BYTES, helper=COMPONENT_RUNUSER, env=component_env())
+                tail = operation_clip(tail_lines(out.data, 10) + tail_lines(err.data, 10))
+            except CliError as error:
+                if error.code not in ("timeout", "cancelled"):
+                    # runuser was not started: only an earlier stop of this restart ran.
+                    checks.append({"id": "command", "result": "failed", "detail": error.code})
+                    return ("failed" if executed else "not_executed"), executed, {"checks": checks, "health": "not_checked"}
+                code = error.code
+                tail = operation_clip(error.details.get("stdout_tail", [])[-10:] + error.details.get("stderr_tail", [])[-10:])
+            executed = True
+            checks.append({"id": "command", "result": "passed" if code == 0 else "failed",
+                           "detail": f"exit {code}" if isinstance(code, int) else code})
+            old = {pid for pid, _ in baseline["pids"]}
+            deadline = time.monotonic() + COMPONENT_START_SECONDS
+            while True:
+                own, _ = component_processes(target, port, uid)
+                fresh = [entry for entry in own if entry[0] not in old]
+                answering = health_connect(port)[0]
+                if (fresh and answering) or code != 0 or time.monotonic() > deadline:
+                    break
+                time.sleep(1)
+            checks += [{"id": "listener", "result": "passed" if fresh else "failed",
+                        "detail": f"pid {fresh[0][0]} listening from the component folder" if fresh else "no new listener"},
+                       {"id": f"port.{port}", "result": "passed" if answering else "failed"}]
+        else:
+            own, _ = component_processes(target, port, uid)
+            checks.append({"id": "listener_gone", "result": "failed" if own else "passed",
+                           "detail": f"{len(own)} listener(s) remain" if own else f"nothing of it listens on port {port}"})
+    finally:
+        os.close(lock)
+    result = {"checks": checks, "before": {"pids": baseline["pids"]}, "output_tail": tail, "health": "not_checked"}
+    verified = all(check["result"] == "passed" for check in checks)
+    return ("verified" if verified else "failed"), executed, result
+
+
+def operation_impact(target, verb):
+    if target == "apache":
+        return SERVICE_RESTARTS["apache"]["impact"]
+    if target in COMPONENT_OPERATIONS:
+        return component_impact(target)
+    return ("Downloads this server's code for the branch and updates its database schema. Apache and PostgreSQL are "
+            "shared, so other servers can be briefly affected. It can take several minutes.")
 
 
 def operation_untrusted(what):
@@ -4985,7 +5293,12 @@ class OperationReceipts(ModelReceipts):
 
 def operation_helper(target):
     """{path, sha256} of the trusted program the plan runs: the init script for apache, else ddistro_server."""
-    path = SERVICE_RESTARTS["apache"]["init"] if target == "apache" else SERVER_HELPER
+    if target == "apache":
+        path = SERVICE_RESTARTS["apache"]["init"]
+    elif target in COMPONENT_OPERATIONS:
+        path = COMPONENT_RUNUSER
+    else:
+        path = SERVER_HELPER
     check_helper(path)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -5030,6 +5343,9 @@ def operation_baseline(target):
     if target == "apache":
         pid, started = service_pid(SERVICE_RESTARTS["apache"])
         return {"running": pid is not None, "pid": pid, "started": started}
+    if target in COMPONENT_OPERATIONS:
+        state = component_state(target)
+        return {key: state[key] for key in ("state", "port", "enabled", "pids")}
     record = helper_status(target)[0]
     baseline = {key: record[key] for key in ("state", "repository_state", "branch", "version", "database_present",
                                              "production_branch", "development_branch")}
@@ -5059,6 +5375,20 @@ def operation_summary(target, verb, branch, resolved, baseline):
         now = f"running as pid {baseline['pid']}" if baseline["running"] else "no running Apache process found"
         return [f"Restart {spec['label']} (apache)", spec["impact"], f"Now: {now}",
                 "Verified only by a new Apache process and every configured Listen port answering."]
+    if target in COMPONENT_OPERATIONS:
+        label, folder = COMPONENT_OPERATIONS[target][0], COMPONENT_OPERATIONS[target][2]
+        port = baseline["port"]
+        now = (f"running as pid {baseline['pids'][0][0]} on port {port}" if baseline["pids"]
+               else f"{baseline['state'].replace('_', ' ')} (port {port})")
+        lines = [f"{verb.capitalize()} {label} ({target})", component_impact(target), f"Now: {now}"]
+        if verb in ("stop", "restart"):
+            lines.append(f"Stops only its own processes listening on port {port} from {folder}; nothing else is signalled.")
+        if verb in ("start", "restart"):
+            lines.append("Runs its own start script as the dwemer account, as DwemerDistro does at startup.")
+            lines.append(f"Verified only by a new listener from {folder} and port {port} answering, not by a health check.")
+        else:
+            lines.append("Verified only by its processes being gone, not by a health check.")
+        return lines
     name = PRODUCTS[target]["name"]
     commit = (baseline["head"] or "unknown")[:12]
     lines = [f"{verb.capitalize()} {name} from origin/{resolved} (channel {branch})",
@@ -5084,8 +5414,18 @@ def cmd_operations_targets(opts, ctx):
                  "handler": "ddistro_server", "branches": list(spec["branches"]), "default_branch": "main",
                  "install_requires": "not-installed", "update_requires": "installed"}
                 for product, spec in PRODUCTS.items()]
+    for component, (label, role, _, _, _) in COMPONENT_OPERATIONS.items():
+        entry = {"id": component, "kind": "component", "role": role, "label": label, "verbs": list(COMPONENT_VERBS),
+                 "handler": "component", "impact": component_impact(component)}
+        try:
+            state = component_state(component)
+            entry.update(state=state["state"], port=state["port"])
+        except (CliError, OSError):
+            entry["state"] = "unknown"
+        targets.append(entry)
     data = {"schema": 1, "preview_seconds": OPERATION_PREVIEW_SECONDS, "targets": targets,
-            "unsupported": {"verbs": OPERATION_UNSUPPORTED_VERBS, "targets": OPERATION_UNSUPPORTED_TARGETS},
+            "unsupported": {"verbs": OPERATION_UNSUPPORTED_VERBS, "targets": OPERATION_UNSUPPORTED_TARGETS,
+                            "components": COMPONENT_UNSUPPORTED},
             "verification": OPERATION_VERIFICATION}
     return data, "\n".join(f"{t['id']:<10} {', '.join(t['verbs'])}" for t in targets)
 
@@ -5101,9 +5441,9 @@ def cmd_operations_preview(opts, ctx):
                        {"reason": "unsupported_verb", "verb": verb,
                         "why": OPERATION_UNSUPPORTED_VERBS.get(verb, "not a typed operation for this target")})
     branch = opts.get("branch")
-    if target == "apache":
+    if target == "apache" or target in COMPONENT_OPERATIONS:
         if branch is not None:
-            raise CliError("invalid_argument", "apache restart takes no --branch.")
+            raise CliError("invalid_argument", f"{target} {verb} takes no --branch.")
     else:
         branch = branch or "main"
         if branch not in PRODUCTS[target]["branches"]:
@@ -5112,7 +5452,9 @@ def cmd_operations_preview(opts, ctx):
     helper = operation_helper(target)
     baseline = operation_baseline(target)
     resolved = None
-    if target != "apache":
+    if target in COMPONENT_OPERATIONS:
+        component_preview_check(target, verb, baseline)
+    elif target != "apache":
         resolved = operation_resolved_branch(branch, baseline)
         if verb == "install" and baseline["state"] != "not-installed":
             raise CliError("refused", f"{target} is {baseline['state']}; install runs only when it is not installed.",
@@ -5138,11 +5480,27 @@ def cmd_operations_preview(opts, ctx):
                                               f"--receipt {receipt['id']} --plan-sha256 {receipt['plan_sha256']}"])
 
 
+def component_preview_check(target, verb, baseline):
+    """Refuses a component operation that cannot apply to its current state; nothing is run."""
+    state = baseline["state"]
+    wanted = {"start": ("stopped",), "stop": ("running",), "restart": ("running", "stopped")}[verb]
+    reasons = {"running": "already_running", "stopped": "not_running", "port_in_use": "port_in_use",
+               "not_enabled": "not_enabled", "not_installed": "not_installed"}
+    if state in wanted and verb == "restart" and not baseline["enabled"]:
+        # A running component whose start script is gone could be stopped but never started again.
+        raise CliError("refused", f"{target} has no start script; restart would leave it stopped.",
+                       {"reason": "not_enabled", "state": state})
+    if state not in wanted:
+        raise CliError("refused", f"{target} is {state.replace('_', ' ')}; {verb} does not apply now.",
+                       {"reason": reasons.get(state, "state_unknown"), "state": state})
+
+
 def operation_view(receipt, replayed=False):
     data = {key: receipt[key] for key in ("target", "verb", "branch", "resolved_branch", "baseline", "summary", "state",
                                           "executed", "verified", "result", "task_id", "thread_id")}
     data.update(receipt_id=receipt["id"], plan_sha256=receipt["plan_sha256"], helper_sha256=receipt["helper"]["sha256"],
-                expires_at=model_stamp(receipt["expires_at"]), replayed=replayed)
+                expires_at=model_stamp(receipt["expires_at"]), replayed=replayed,
+                impact=operation_impact(receipt["target"], receipt["verb"]))
     return data
 
 
@@ -5241,6 +5599,8 @@ def cmd_operations_apply(opts, ctx):
     # exclusively itself and ddistro_server takes it shared, so neither waits on a lock this process holds.
     if receipt["target"] == "apache":
         state, executed, result = operation_run_restart(dict(ctx, warnings=[]))
+    elif receipt["target"] in COMPONENT_OPERATIONS:
+        state, executed, result = operation_run_component(receipt)
     else:
         state, executed, result = operation_run_server(receipt)
     result["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

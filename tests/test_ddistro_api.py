@@ -1008,6 +1008,142 @@ class AuthImport(unittest.TestCase):
             self.assertFalse(Path(home, "auth.json").exists())
 
 
+class WebOperations(unittest.TestCase):
+    """register --kind web, its token file, and the typed operations only web clients reach."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.patches = [patch.object(api, "ROOT", self.temp.name),
+                        patch.object(api, "TOKEN_DIR", self.temp.name + "/etc/assistant-clients")]
+        for item in self.patches:
+            item.start()
+        os.mkdir(self.temp.name + "/etc", 0o755)
+        os.chmod(self.temp.name + "/etc", 0o755)
+        self.group = __import__("grp").getgrgid(os.getgid()).gr_name
+        self.app = api.App.__new__(api.App)
+        self.app.store = api.Store()
+        self.app.lock = threading.Condition(threading.RLock())
+        self.app.sessions, self.app.web_applies = {}, collections.OrderedDict()
+        self.calls = []
+        self.app.agent = types.SimpleNamespace(run_ddistro=self.fake_ddistro)
+        self.handler = api.Handler.__new__(api.Handler)
+        self.handler.server = types.SimpleNamespace(app=self.app)
+        self.token_file = api.TOKEN_DIR + "/chevo.token"
+
+    def tearDown(self):
+        self.app.store.db.close()
+        for item in self.patches:
+            item.stop()
+        self.temp.cleanup()
+
+    def fake_ddistro(self, argv):
+        self.calls.append(argv)
+        task, thread = api.web_binding("chevo")
+        plan = {"receipt_id": "a" * 32, "plan_sha256": "b" * 64, "target": "apache", "verb": "restart",
+                "task_id": task, "thread_id": thread, "summary": ["Restart Apache web server (apache)"]}
+        if argv[:2] == ["operations", "preview"]:
+            return True, dict(plan, state="previewed", executed=None, expires_at="2026-12-02T12:00:00Z",
+                              impact="Apache is shared.")
+        return True, dict(plan, state="verified", executed=True, verified=True,
+                          result={"checks": [{"id": "new_process", "result": "passed", "detail": "pid 1 -> 2"}]})
+
+    def register(self):
+        with patch("sys.stdout", io.StringIO()) as output:
+            api.register_web(self.app.store, "chevo", self.token_file, self.group)
+        return json.loads(output.getvalue())
+
+    def test_register_web_writes_only_the_token_privately_and_rotates(self):
+        self.assertNotIn("token", self.register())
+        token = Path(self.token_file).read_text()
+        self.assertEqual(Path(self.token_file).stat().st_mode & 0o777, 0o640)
+        self.assertEqual(Path(api.TOKEN_DIR).stat().st_mode & 0o777, 0o750)
+        self.assertRegex(token, r"^[A-Za-z0-9_-]{40,}$")
+        row = self.app.store.rows("SELECT kind, digest FROM clients WHERE id='chevo'")[0]
+        self.assertEqual(row["kind"], "web")
+        self.assertTrue(self.register()["rotated"])
+        self.assertNotEqual(Path(self.token_file).read_text(), token)
+        self.assertNotEqual(self.app.store.rows("SELECT digest FROM clients WHERE id='chevo'")[0]["digest"], row["digest"])
+        self.assertEqual([p.name for p in Path(api.TOKEN_DIR).iterdir()], ["chevo.token"])
+
+    def test_register_web_refuses_chat_clients_and_other_paths(self):
+        self.app.store.write("INSERT INTO clients(id, digest) VALUES('game-a','x')")
+        with self.assertRaises(api.ApiError) as error:
+            api.register_web(self.app.store, "game-a", api.TOKEN_DIR + "/game-a.token", self.group)
+        self.assertEqual(error.exception.code, "client_exists_revoke_first")
+        for path in ("/etc/passwd", api.TOKEN_DIR + "/../x.token", api.TOKEN_DIR + "/Chevo.txt"):
+            with self.assertRaises(api.ApiError) as error:
+                api.register_web(self.app.store, "chevo", path, self.group)
+            self.assertEqual(error.exception.code, "invalid_token_file")
+
+    def test_only_web_tokens_authenticate_as_web(self):
+        self.register()
+        self.app.store.write("INSERT INTO clients(id, digest) VALUES('game-a', ?)",
+                             (__import__("hashlib").sha256(b"chat-token").hexdigest(),))
+        self.handler.headers = {"Authorization": "Bearer " + Path(self.token_file).read_text()}
+        self.assertEqual(self.handler.authenticate(), ("chevo", "web"))
+        self.handler.headers = {"Authorization": "Bearer chat-token"}
+        self.assertEqual(self.handler.authenticate(), ("game-a", "game"))
+
+    def test_chat_clients_get_403_and_web_capabilities_report_operations(self):
+        for method, path in (("GET", "/v1/operations/targets"), ("POST", "/v1/operations/preview"),
+                             ("POST", "/v1/operations/apply")):
+            with self.assertRaises(api.ApiError) as error:
+                self.handler.route(method, path, {}, "game-a", "game")
+            self.assertEqual(error.exception.status, 403)
+        self.assertEqual(self.calls, [])
+        result = self.handler.route("GET", "/v1/capabilities", {}, "chevo", "web")
+        self.assertEqual((result["kind"], result["permissions"], result["operations"]),
+                         ("web", ["chat", "operations"], {"revision": 1}))
+
+    def test_preview_and_apply_bodies_are_strict(self):
+        for body in ({"target": "apache"}, {"target": "apache", "verb": "restart", "command": "id"},
+                     {"target": "apache", "verb": ["restart"]}, {"target": "../x", "verb": "restart"},
+                     {"target": "herika", "verb": "update", "branch": "a/../b"}):
+            with self.assertRaises(api.ApiError) as error:
+                self.handler.route("POST", "/v1/operations/preview", body, "chevo", "web")
+            self.assertEqual((error.exception.status, error.exception.code["code"]), (400, "invalid_arguments"))
+        for verb in ("install", "uninstall", "repair"):
+            with self.assertRaises(api.ApiError) as error:
+                self.handler.route("POST", "/v1/operations/preview", {"target": "herika", "verb": verb}, "chevo", "web")
+            self.assertEqual(error.exception.code["code"], "unsupported")
+        for body in ({"receipt": "a" * 32}, {"receipt": "A" * 32, "plan_sha256": "b" * 64},
+                     {"receipt": "a" * 32, "plan_sha256": "b" * 64, "force": True}):
+            with self.assertRaises(api.ApiError) as error:
+                self.handler.route("POST", "/v1/operations/apply", body, "chevo", "web")
+            self.assertEqual(error.exception.status, 400)
+        self.assertEqual(self.calls, [])
+        with self.assertRaises(ValueError):
+            json.loads('{"receipt": "a", "receipt": "b"}', object_pairs_hook=api.strict_object)
+
+    def test_preview_then_apply_runs_the_bound_receipt_once(self):
+        preview = self.handler.route("POST", "/v1/operations/preview", {"target": "apache", "verb": "restart"},
+                                     "chevo", "web")
+        task, thread = api.web_binding("chevo")
+        self.assertEqual(self.calls[0], ["operations", "preview", "--target", "apache", "--verb", "restart",
+                                         "--task", task, "--thread", thread])
+        self.assertEqual(set(preview), {"receipt", "plan_sha256", "summary", "expires_at", "impact"})
+        body = {"receipt": preview["receipt"], "plan_sha256": preview["plan_sha256"]}
+        result = self.handler.route("POST", "/v1/operations/apply", body, "chevo", "web")
+        self.assertEqual((result["state"], result["verified"]), ("verified", True))
+        self.assertEqual(self.handler.route("POST", "/v1/operations/apply", body, "chevo", "web"), result)
+        self.assertEqual(len([argv for argv in self.calls if argv[1] == "apply"]), 1)
+        other = self.handler.route("POST", "/v1/operations/apply", body, "other-web", "web")
+        self.assertEqual(other["state"], "not_executed")
+
+    def test_cli_matrix_offers_component_verbs_but_no_branch(self):
+        cli = load("ddistro")
+        for component in cli.COMPONENT_OPERATIONS:
+            self.assertEqual(cli.OPERATION_VERBS[component], ("start", "stop", "restart"))
+        self.assertNotIn("postgresql", cli.OPERATION_VERBS)
+        self.assertNotIn("higgs", cli.OPERATION_VERBS)
+        with self.assertRaises(cli.CliError) as error:
+            cli.component_preview_check("xtts", "start", {"state": "running", "enabled": True})
+        self.assertEqual(error.exception.details["reason"], "already_running")
+        with self.assertRaises(cli.CliError) as error:
+            cli.component_preview_check("xtts", "restart", {"state": "running", "enabled": False})
+        self.assertEqual(error.exception.details["reason"], "not_enabled")
+        cli.component_preview_check("xtts", "stop", {"state": "running", "enabled": False})
+
+
 class SharedProviderKeys(unittest.TestCase):
     def setUp(self):
         self.keys = load("ddistro_keys")

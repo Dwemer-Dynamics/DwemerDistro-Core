@@ -50,8 +50,8 @@ ddistro_api revoke my-mod
 
 Registration is local administration, not an HTTP endpoint. Only SHA-256 token
 digests are stored. Revocation denies subsequent authenticated requests; a stream
-already authorized may finish its bounded 15-second connection. Public clients
-have only `chat`: no host shell, SQL, service control, file changes, Launcher
+already authorized may finish its bounded 15-second connection. Chat clients
+(the default kind) have only `chat`: no host shell, SQL, service control, file changes, Launcher
 memory, account methods, approvals or game actions. Their worker has no distro
 dynamic tools; native execution, apps, browser and agent spawning are disabled
 in its pinned runtime configuration. The existing outer sandbox remains enforced.
@@ -63,6 +63,57 @@ credentials are not sent to mods. Each client's conversation/task/thread mapping
 is separate. V1 persists game conversation history but does not enable a learned
 game memory tool; Launcher memories remain inaccessible. Adding game actions or
 configuration permissions requires an explicit future typed adapter and policy.
+
+## Web operations
+
+A local web server (CHIM 4, `chevo`) can also run Core's typed distro operations
+after its own user approves each one. Register it as a `web` client:
+
+```sh
+ddistro_api register chevo --kind web \
+  --token-file /etc/dwemerdistro/assistant-clients/chevo.token --group www-data
+```
+
+The token is never printed. It is written atomically, as the only content of the
+file, root:GROUP 0640; the folder is root:GROUP 0750 and is created if missing.
+Token files live only in `/etc/dwemerdistro/assistant-clients/`. Running register
+again for a web client rotates its token. A chat client of the same name is
+refused (revoke it first); `revoke` does not delete the token file. `update.sh`
+registers `chevo` once when `/opt/chevo` and `www-data` exist and its token file
+is missing; it never rotates an existing token, and a failure only warns.
+
+A web client keeps `chat` and adds `operations`. Only web clients may call these;
+chat clients get 403 `permission_denied`.
+
+| Method/path | Body/result |
+|---|---|
+| GET `/v1/capabilities` | `{version, client, kind: "web", permissions: ["chat","operations"], operations: {revision: 1}}` |
+| GET `/v1/operations/targets` | `{targets: [{id, label, kind, verbs, impact, state?, branches?, role?}], unsupported: [{id, reason}]}` |
+| POST `/v1/operations/preview` | `{target, verb, branch?}` -> `{receipt, plan_sha256, summary, expires_at, impact}` |
+| POST `/v1/operations/apply` | `{receipt, plan_sha256}` -> `{state, verified, summary, checks}` |
+
+- Target kinds and verbs: `apache` `restart`; `server` (herika, lorkhan, stobe,
+  dialectic, reign) `update` on a branch the target lists; `component` (shipped
+  TTS/STT) `start`, `stop`, `restart`. Install, repair, uninstall, `--force`,
+  PostgreSQL, shell, SQL, paths and raw commands are never reachable. ASSISTANT.md
+  "Typed service operations" defines each handler and its verification.
+- The API runs `/usr/local/bin/ddistro operations targets|preview|apply ... --json`
+  exactly as the broker runs ddistro: the trusted root-owned file, fixed PATH, no
+  stdin, a time bound, 1 MiB of output and envelope checks. No model runs.
+- Receipts are bound to the client (a fixed task and thread derived from its
+  name), so another client cannot apply them. A receipt expires after 120 seconds.
+- Bodies are strict JSON objects with only the listed keys (no duplicate keys,
+  NaN or Infinity), at most 4 KiB.
+- Preview errors are `{"error": {"code", "message", "reason"?}}` with code
+  `invalid_arguments` (400), `unsupported` (422), `busy` or `refused` (409), or
+  `helper_unavailable` (503). `reason` is Core's short reason word, such as
+  `not_running`, `already_running` or `branch_not_allowed`.
+- Apply states: `verified`, `unverified`, `failed`, `busy`, `stale`, `expired`,
+  `not_executed`, `executing`. `verified` is true only when Core's receipt says
+  verified and every recorded check passed. An apply that is still running after
+  45 seconds answers `executing`; applying the same receipt and hash again returns
+  the outcome. One web apply runs at a time; another answers `busy`. An outcome
+  Core could not report is `unverified` with a summary saying it is unknown.
 
 ## Public endpoints
 
