@@ -20,7 +20,8 @@ running() {
     [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ] || return 1
     local executable
     executable=$(readlink -f "/proc/$pid/exe" 2>/dev/null) || return 1
-    case "$executable" in "$root"/versions/*/ReignBetaServer|"$root"/versions/*/ReignServer) return 0 ;; *) return 1 ;; esac
+    # current/ is a real copy; versions/* covers servers started from the older symlinked layout.
+    case "$executable" in "$root"/current/ReignBetaServer|"$root"/current/ReignServer|"$root"/versions/*/ReignBetaServer|"$root"/versions/*/ReignServer) return 0 ;; *) return 1 ;; esac
 }
 
 stop() {
@@ -196,17 +197,37 @@ PY
             cp -a "$package/." "$root/versions/$version/"
         fi
         chmod +x "$root/versions/$version/$executable"
-        old=$(readlink "$root/current" 2>/dev/null || true)
+        # Windows reads current/ through \\wsl.localhost, which cannot follow WSL symlinks, so it is a real copy.
+        old=$(cat "$root/current-version" 2>/dev/null || true)
+        if [ -z "$old" ] && [ -L "$root/current" ]; then old=$(basename "$(readlink "$root/current")"); fi
+        # Finish an interrupted swap; current.next and current.previous only ever hold copies or links.
+        if [ ! -e "$root/current" ] && [ ! -L "$root/current" ] && { [ -e "$root/current.previous" ] || [ -L "$root/current.previous" ]; }; then
+            mv -T "$root/current.previous" "$root/current"
+        fi
+        rm -rf -- "$root/current.next" "$root/current.previous"
+        install -d "$root/current.next"
+        cp -a "$root/versions/$version/." "$root/current.next/"
         was_running=0
         if running; then was_running=1; fi
         stop
-        ln -s "versions/$version" "$root/current.next"
-        mv -Tf "$root/current.next" "$root/current"
+        had_current=0
+        if [ -e "$root/current" ] || [ -L "$root/current" ]; then mv -T "$root/current" "$root/current.previous"; had_current=1; fi
+        mv -T "$root/current.next" "$root/current"
+        printf '%s\n' "$version" > "$root/current-version.next"
+        mv -f "$root/current-version.next" "$root/current-version"
         if ! start; then
-            if [ -n "$old" ]; then ln -s "$old" "$root/current.recover"; mv -Tf "$root/current.recover" "$root/current"; [ "$was_running" = 0 ] || start; fi
-            if [ -z "$old" ]; then rm -f "$root/current"; fi
+            rm -rf -- "$root/current"
+            if [ "$had_current" = 1 ]; then mv -T "$root/current.previous" "$root/current"; fi
+            if [ -n "$old" ] && [ ! -L "$root/current" ]; then
+                printf '%s\n' "$old" > "$root/current-version.next"
+                mv -f "$root/current-version.next" "$root/current-version"
+            else
+                rm -f "$root/current-version"
+            fi
+            if [ "$had_current" = 1 ] && [ "$was_running" = 1 ]; then start; fi
             exit 1
         fi
+        rm -rf -- "$root/current.previous"
         python3 /usr/local/bin/ddistro_reign_versions.py record || echo 'Could not record rollback compatibility for this build.' >&2
         [ "$was_running" = 1 ] || stop
         echo 'Reign runtime activated and health checked; prior version retained.'

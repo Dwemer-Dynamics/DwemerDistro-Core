@@ -29,16 +29,32 @@ def artifact(version_id):
     return path
 
 
+def current_id():
+    """current/ is a copy named by current-version; older installs used a versions/ symlink."""
+    try:
+        version_id = (ROOT / 'current-version').read_text().strip()
+    except FileNotFoundError:
+        current = ROOT / 'current'
+        if not current.is_symlink() or current.resolve().parent != (ROOT / 'versions').resolve():
+            return ''
+        version_id = current.resolve().name
+    return version_id if ID.fullmatch(version_id) else ''
+
+
 def record_current():
     """Bind a healthy running artifact's manifest to the schema version it actually supports."""
-    current = (ROOT / 'current').resolve()
-    if current.parent != (ROOT / 'versions').resolve() or not ID.fullmatch(current.name):
+    version_id = current_id()
+    if not version_id:
         return
     try:
+        current = artifact(version_id)
+        if (ROOT / 'current' / 'reign-linux-artifact.json').read_bytes() != (current / 'reign-linux-artifact.json').read_bytes():
+            return
         with urllib.request.urlopen('http://127.0.0.1:5101/health', timeout=2) as response:
             health = json.loads(response.read(16384))
         pid = int(pathlib.Path('/run/dwemerdistro-reign/server.pid').read_text())
-        if pathlib.Path(f'/proc/{pid}/exe').resolve() not in {current / 'ReignServer', current / 'ReignBetaServer'} or health.get('processId') != pid:
+        executables = {(ROOT / 'current' / name).resolve() for name in ('ReignServer', 'ReignBetaServer')}
+        if pathlib.Path(f'/proc/{pid}/exe').resolve() not in executables or health.get('processId') != pid:
             return
         schema = health.get('databaseSchemaVersion')
         if not (health.get('ok') is True and health.get('service') == 'BannerlordReignServer'
@@ -48,12 +64,11 @@ def record_current():
             return
     except (OSError, ValueError, subprocess.SubprocessError):
         return  # Stopped and pre-reporting builds cannot establish rollback compatibility.
-    path = artifact(current.name)
-    manifest = path / 'reign-linux-artifact.json'
+    manifest = current / 'reign-linux-artifact.json'
     release = json.loads(manifest.read_text())
-    metadata = dict(id=current.name, manifestSha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+    metadata = dict(id=version_id, manifestSha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
         databaseName='reign', databaseSchemaVersion=schema, version=release.get('version', health.get('serverVersion', 'unknown')))
-    destination = ROOT / 'rollback-metadata' / (current.name + '.json')
+    destination = ROOT / 'rollback-metadata' / (version_id + '.json')
     temporary = destination.with_suffix('.tmp')
     temporary.write_text(json.dumps(metadata))
     temporary.replace(destination)
@@ -82,7 +97,7 @@ def main():
         record_current()
         return
     schema = database_version()
-    current = (ROOT / 'current').resolve().name
+    current = current_id()
     if action == 'check':
         version_id = sys.argv[2]
         if version_id == current:
