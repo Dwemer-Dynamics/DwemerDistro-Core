@@ -1,7 +1,7 @@
 #!/bin/bash
 # Installs Microsoft's .NET 10 for DwemerDistro mods that run .NET servers.
 #   install_dotnet_runtime [runtime]  ASP.NET Core Runtime 10 (aspnetcore-runtime-10.0), used by Mirthwood: Echoes
-#   install_dotnet_runtime sdk        .NET 10 SDK (dotnet-sdk-10.0), used by ddistro_reign build
+#   install_dotnet_runtime sdk        .NET 10 SDK (dotnet-sdk-10.0), used by Reign server setup
 # Packages come from Microsoft's Debian feed, configured through its packages-microsoft-prod package.
 # Already installed: nothing changes.
 

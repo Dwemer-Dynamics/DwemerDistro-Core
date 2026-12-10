@@ -157,7 +157,7 @@ RELAY_MTA = "esmtp-run"
 # Provides libtinfo-dev (its Replaces names only ncurses-dev). Accepted only with that empty payload.
 DOC_ONLY_SUCCESSORS = {"libtinfo-dev": "libncurses-dev"}
 # The vendor feeds Core's own installers add on Debian 12: NVIDIA CUDA (install_cuda_dependencies,
-# through cuda-keyring) and Microsoft .NET (ddistro_reign build). Only these exact entries are
+# through cuda-keyring) and Microsoft .NET (Reign server setup). Only these exact entries are
 # recognised; each moves to the vendor's Debian 13 feed, signed by a key fetched for that feed and
 # accepted only with its pinned fingerprint (the Debian 12 keys are not reused). APT pins let a feed
 # supply only the versioned user-space packages below: never a GPU driver, compat libcuda, kernel

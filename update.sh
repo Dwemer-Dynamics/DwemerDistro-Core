@@ -145,6 +145,15 @@ print_header "UPDATING SYSTEM FILES"
 print_step "Copying scripts to /usr/local/bin"
 cp /home/dwemer/dwemerdistro/bin/* /usr/local/bin/ 2>/dev/null
 if [ $? -eq 0 ]; then
+    # Retire the stock Reign helpers when updating a previously prepared distro.
+    while read -r digest path; do
+        if [ -f "$path" ] && [ ! -L "$path" ] && printf '%s  %s\n' "$digest" "$path" | sha256sum --check --status; then
+            rm -- "$path" || exit 1
+        fi
+    done <<'RETIRED_SCRIPTS'
+dde3e8de44eb6a5b88ace25d1d7fd6ff459231756cc4f1a2d39f28e6fd05c78b  /usr/local/bin/ddistro_reign
+3f5aa50e30563a68984bc8dc40d332db9cb3e51853b8b6be4f79a6d092c25ee9  /usr/local/bin/ddistro_reign_versions.py
+RETIRED_SCRIPTS
     # Set executable permissions for all scripts; when preserving, only for the ones just copied.
     if [ "$PRESERVE_LOCAL_CHANGES" -eq 1 ]; then
         for script in /home/dwemer/dwemerdistro/bin/*; do
