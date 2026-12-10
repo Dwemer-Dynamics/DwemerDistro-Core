@@ -94,12 +94,18 @@ ASSET_EXTENSIONS = (".png", ".jpg", ".jpeg")
 REQUIREMENT_KEYS = {"php", "postgresql"}
 SETUP_KEYS = {"config_template", "config_path", "token_placeholder", "database_placeholder",
               "migrate_script"}
+# The only optional setup key: a tracked .sh file the mod uses to start and stop its own worker.
+OPTIONAL_SETUP_KEYS = {"service_script"}
 PLACEHOLDER_PATTERN = re.compile(r"^[A-Za-z0-9_]{6,64}\Z")
 MAX_MANIFEST_BYTES = 16 * 1024
 MAX_TEMPLATE_BYTES = 256 * 1024
 CHECK_TIMEOUT = 300
 CLONE_TIMEOUT = 900
 MIGRATE_TIMEOUT = 600
+# Seconds a mod's service script may take to start or stop its worker and return.
+SERVICE_TIMEOUT = 60
+# Root-owned, so a mod can never replace its log with a link.
+SERVICE_LOG_ROOT = "/var/log/dwemerdistro-custom-mods"
 PHP_SECURITY_HELPERS = ("/usr/local/bin/ensure_php_security", "/home/dwemer/dwemerdistro/bin/ensure_php_security")
 
 
@@ -288,13 +294,18 @@ def parse_manifest(raw):
     result["requirements"] = {"php": "8.2", "postgresql": True}
 
     setup = manifest.get("setup")
-    if not isinstance(setup, dict) or set(setup) != SETUP_KEYS:
-        raise ModError("Manifest setup must contain exactly: " + ", ".join(sorted(SETUP_KEYS)))
+    if not isinstance(setup, dict) or not SETUP_KEYS <= set(setup) <= SETUP_KEYS | OPTIONAL_SETUP_KEYS:
+        raise ModError("Manifest setup must contain exactly: " + ", ".join(sorted(SETUP_KEYS))
+                       + " (and optionally service_script)")
     clean_setup = {}
     for key in ("config_template", "config_path", "migrate_script"):
         clean_setup[key] = validate_relative_path(setup.get(key), "setup." + key)
         if not clean_setup[key].endswith(".php"):
             raise ModError(f"Manifest setup.{key} must be a .php file.")
+    if "service_script" in setup:
+        clean_setup["service_script"] = validate_relative_path(setup["service_script"], "setup.service_script")
+        if not clean_setup["service_script"].endswith(".sh"):
+            raise ModError("Manifest setup.service_script must be a .sh file.")
     for key in ("token_placeholder", "database_placeholder"):
         value = setup.get(key)
         if not isinstance(value, str) or not PLACEHOLDER_PATTERN.match(value):
@@ -395,8 +406,8 @@ def validate_tree(entries, manifest):
     for path in paths:
         if path == private or path.startswith(private + "/") or private.startswith(path + "/"):
             raise ModError(f"The repository tracks the private config path {private}.")
-    for key in ("config_template", "migrate_script"):
-        if setup[key] not in paths:
+    for key in ("config_template", "migrate_script", "service_script"):
+        if key in setup and setup[key] not in paths:
             raise ModError(f"The repository does not contain setup.{key} ({setup[key]}).")
     if manifest["health_path"] not in paths:
         raise ModError("The repository does not contain the manifest health_path file.")
@@ -559,7 +570,7 @@ def asset_urls(entry):
 
 # --- Process helpers ------------------------------------------------------------------
 
-def run(args, *, user=None, cwd=None, timeout=120, input_bytes=None, env_extra=None):
+def run(args, *, user=None, cwd=None, timeout=120, input_bytes=None, env_extra=None, output=None):
     env = {"PATH": SAFE_PATH, "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
     if user:
         env["HOME"] = "/home/" + user if user == APP_USER else "/"
@@ -569,6 +580,10 @@ def run(args, *, user=None, cwd=None, timeout=120, input_bytes=None, env_extra=N
     if user and os.geteuid() == 0:
         command = ["runuser", "-u", user, "--"] + command
     try:
+        if output is not None:
+            # Both streams go to an open file (a service log), so a worker left running cannot hold a pipe open.
+            return subprocess.run(command, cwd=cwd or "/", env=env, stdin=subprocess.DEVNULL, stdout=output,
+                                  stderr=subprocess.STDOUT, timeout=timeout)
         return subprocess.run(command, cwd=cwd or "/", env=env, input=input_bytes,
                               capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -1510,6 +1525,97 @@ def setup_web():
     return port
 
 
+# --- Mod services (a mod's own background worker; run as dwemer, never root) ------------
+
+def service_script(entry):
+    """The service_script recorded in a registry entry, validated again; "" when the mod has none."""
+    setup = entry.get("setup") if isinstance(entry.get("setup"), dict) else {}
+    if setup.get("service_script") is None:
+        return ""
+    script = validate_relative_path(setup["service_script"], "setup.service_script")
+    if not script.endswith(".sh"):
+        raise ModError("The recorded service script is not a .sh file.")
+    return script
+
+
+def open_service_log(mod_id):
+    """Append handle on /var/log/dwemerdistro-custom-mods/<id>.log; root owns the folder and the file."""
+    if os.path.islink(SERVICE_LOG_ROOT):
+        raise ModError(f"Refusing to use linked log folder {SERVICE_LOG_ROOT}.")
+    os.makedirs(SERVICE_LOG_ROOT, exist_ok=True)
+    os.chown(SERVICE_LOG_ROOT, 0, 0)
+    os.chmod(SERVICE_LOG_ROOT, 0o755)
+    path = f"{SERVICE_LOG_ROOT}/{validate_mod_id(mod_id)}.log"
+    try:
+        # Non-blocking, so a FIFO fails at once instead of holding up startup.
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY,
+                     0o640)
+    except OSError:
+        raise ModError(f"Could not open {path}.")
+    info_ = os.fstat(fd)
+    if not stat.S_ISREG(info_.st_mode) or info_.st_uid != 0:
+        os.close(fd)
+        raise ModError(f"{path} is not a root-owned file.")
+    # The app account's group may read it, so the mod author can; only root opens it for writing.
+    os.fchown(fd, 0, pwd.getpwnam(APP_USER).pw_gid)
+    os.fchmod(fd, 0o640)
+    return fd
+
+
+def run_service(entry, action):
+    """Run the mod's service script as dwemer with start or stop, in its folder; raises ModError on failure.
+
+    The script must start or stop its worker and return; timeout stops one that runs longer.
+    """
+    folder = checked_folder(entry)
+    script = service_script(entry)
+    if path_has_linked_part(folder) or path_has_links(folder, script):
+        raise ModError(f"The service script {script} goes through a link.")
+    try:
+        fd = os.open(folder + "/" + script, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+    except OSError:
+        raise ModError(f"The service script {script} is missing or a link.")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ModError(f"The service script {script} is not a regular file.")
+    finally:
+        os.close(fd)
+    log = open_service_log(entry["id"])
+    try:
+        os.write(log, f"--- {now_utc()} {action}\n".encode())
+        result = run(["timeout", "-k", "5", str(SERVICE_TIMEOUT), "bash", script, action], user=APP_USER,
+                     cwd=folder, timeout=SERVICE_TIMEOUT + 15, output=log)
+    finally:
+        os.close(log)
+    if result.returncode == 124:
+        raise ModError(f"The service script did not {action} within {SERVICE_TIMEOUT} seconds.")
+    if result.returncode != 0:
+        raise ModError(f"The service script {action} exited with code {result.returncode}.")
+
+
+def services(entries, action):
+    """Start or stop the service of each entry that has one; one failure never stops the others.
+
+    Only a ready mod is started; stop runs for any registered mod. Returns the number that failed.
+    """
+    done = {"start": "started", "stop": "stopped"}[action]
+    failed = 0
+    for entry in entries:
+        try:
+            if not service_script(entry):
+                continue
+            if action == "start" and entry.get("state") != "ready":
+                info(f"{entry['id']}: service not started; the mod is {entry.get('state')}.")
+                continue
+            run_service(entry, action)
+            ok(f"{entry['id']}: service {done}.")
+        except (ModError, OSError) as error:
+            failed += 1
+            print(f"[FAIL] {entry.get('id')}: service {action} failed: " + redact(str(error)),
+                  file=sys.stderr, flush=True)
+    return failed
+
+
 # --- Backup ---------------------------------------------------------------------------
 
 def backup(entry):
@@ -1666,6 +1772,7 @@ def command_install(args):
     entry.update(state="ready", message="Installed.", updated_at=now_utc())
     write_entry(entry)
     ok(f"{manifest['name']} is installed.")
+    services([entry], "start")
 
 
 def pwd_uid(name):
@@ -1724,11 +1831,14 @@ def command_update(args):
         entry.pop("operation_pid", None)
         entry["updated_at"] = now_utc()
         write_entry(entry)
+        if progress.get("stopped") and entry["state"] == "ready":
+            services([entry], "start")
         raise
     entry.pop("operation_pid", None)
     entry.update(state="ready", message="Up to date.", updated_at=now_utc())
     write_entry(entry)
     ok(f"{entry['name']} is up to date.")
+    services([entry], "start")
 
 
 def branch_target(args, entry):
@@ -1802,11 +1912,15 @@ def command_switch(args):
             entry.update(switch_rollback(entry, folder, old_branch, old_commit, target, error, progress))
         entry["updated_at"] = now_utc()
         write_entry(entry)
+        # The restored entry names the previous code's service script.
+        if progress.get("stopped") and entry.get("state") == "ready":
+            services([entry], "start")
         raise
     entry.pop("operation_pid", None)
     entry.update(state="ready", message=f"Switched to branch {target}.", updated_at=now_utc())
     write_entry(entry)
     ok(f"{entry['name']} is now on branch {target}.")
+    services([entry], "start")
 
 
 def switch_rollback(entry, folder, old_branch, old_commit, target, error, progress):
@@ -1894,6 +2008,9 @@ def update_checkout(entry, folder, source, local, branch, progress, expect_commi
     collisions = incoming_collisions(folder, new_paths - old_paths)
     if collisions:
         raise ModError(f"The update would replace local file {collisions[0]}. Nothing was updated.")
+    # Stopped with the installed code's script before that code changes; the caller starts it again.
+    services([entry], "stop")
+    progress["stopped"] = True
     if switching:
         git(["checkout", "--quiet", "-B", branch, expect_commit], cwd=folder, message="Could not switch branches.")
     else:
@@ -2263,6 +2380,7 @@ def command_unregister(args):
     acquire_lock()
     entry = read_entry(args["id"])
     refuse_pending_move(entry)
+    services([entry], "stop")
     write_entry(unregistered_entry(entry))
     ok(f"{entry['name']} was removed from the list. Its folder {entry['folder']} and database "
        f"{entry['database']} were kept; add the same repository again to restore it.")
@@ -2284,7 +2402,7 @@ def tombstone_problem(entry, mod_id):
         return "The removed custom mod record is incomplete."
     setup = entry.get("setup")
     try:
-        if not isinstance(setup, dict) or set(setup) != SETUP_KEYS:
+        if not isinstance(setup, dict) or not SETUP_KEYS <= set(setup) <= SETUP_KEYS | OPTIONAL_SETUP_KEYS:
             raise ModError("")
         validate_relative_path(setup.get("config_path"), "setup.config_path")
     except ModError:
@@ -2334,6 +2452,7 @@ def restore_entry(entry, remote_manifest, remote_commit, policy=None):
     setup_web()
     write_entry(restored)
     ok(f"{entry['name']} is back in the list. Its files, private config, and database were kept as they were.")
+    services([restored], "start")
 
 
 def restored_entry(entry, head, remote_commit, setup_present):
@@ -2429,6 +2548,16 @@ def command_status(args):
     print(json.dumps({"schema_version": STATUS_SCHEMA_VERSION, "mods": mods}))
 
 
+def command_services(args):
+    """start-services / stop-services: every registered mod's service, or one mod's."""
+    require_root()
+    acquire_lock()
+    action = "start" if args["command"] == "start-services" else "stop"
+    failed = services([read_entry(args["id"])] if args.get("id") else list_entries(), action)
+    if failed:
+        raise ModError(f"{failed} custom mod service(s) did not {action}; see {SERVICE_LOG_ROOT}/<id>.log.")
+
+
 def release_support():
     """Load the distro-owned sibling helper, never a module from an installed mod."""
     name = "ddistro_mod_release"
@@ -2464,6 +2593,8 @@ USAGE = """Usage: ddistro_custom_mod <command> [options]
   backup <id>                          Back up the private config and database.
   unregister <id>                      Remove from the list; files and database are kept,
                                        and adding the same repository again restores it.
+  start-services [<id>]                Run each ready mod's setup.service_script with start, as dwemer.
+  stop-services [<id>]                 Run each registered mod's setup.service_script with stop, as dwemer.
   setup-web                            Create or move the shared loopback listener on
                                        CUSTOM_MODS_PORT from /etc/dwemerdistro_services.conf.
   setup-web --protect-project <id>     Also deny /custom-mods/<id> source folders and private
@@ -2541,8 +2672,10 @@ def parse_args(argv):
         if len(positional) > 1 or (positional and args.get("local_source")):
             raise ModError(f"{command} takes one repository URL.")
         args["url"] = positional[0] if positional else None
-    elif command in ("update", "backup", "unregister", "status", "branches", "switch", "migrate-root"):
-        if len(positional) > 1 or (command != "status" and len(positional) != 1):
+    elif command in ("update", "backup", "unregister", "status", "branches", "switch", "migrate-root",
+                     "start-services", "stop-services"):
+        if len(positional) > 1 or (command not in ("status", "start-services", "stop-services")
+                                   and len(positional) != 1):
             raise ModError(f"{command} takes one custom mod id.")
         args["id"] = validate_mod_id(positional[0]) if positional else None
         if command == "switch" and not (args.get("branch") and args.get("expect_commit")):
@@ -2569,7 +2702,8 @@ COMMANDS = {"status": command_status, "check": command_check, "install": command
             "release-pair": command_release,
             "update": command_update, "backup": command_backup, "unregister": command_unregister,
             "branches": command_branches, "switch": command_switch, "setup-web": command_setup_web,
-            "migrate-root": command_migrate_root}
+            "migrate-root": command_migrate_root, "start-services": command_services,
+            "stop-services": command_services}
 
 
 def main(argv):

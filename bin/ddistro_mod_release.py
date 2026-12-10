@@ -381,8 +381,11 @@ def command(manager, args):
                     previous.pop("unregistered_from", None)
                 else:
                     raise ValueError("Mod id is already claimed; no existing installation is adopted.")
+        # A release may add, move or drop its service_script; the rest of the setup contract is fixed.
+        fixed_setup = {k: v for k, v in manifest["setup"].items() if k != "service_script"}
         if previous and (previous["id"] != mod_id or previous["repository"] != doc["repository"] or
-                         previous["setup"] != manifest["setup"] or previous.get("server_folder", "") != manifest["server_folder"]):
+                         {k: v for k, v in previous["setup"].items() if k != "service_script"} != fixed_setup or
+                         previous.get("server_folder", "") != manifest["server_folder"]):
             raise ValueError("Release identity, server folder or private configuration contract changed.")
         pending = previous.get("pending_release") if previous else None
         if pending and pending["descriptor_sha256"] != pin:
@@ -408,6 +411,8 @@ def command(manager, args):
             stage, template = unpack(m, doc, manifest, base, assets, temporary)
             if previous:
                 m.backup(previous)
+                # The installed release's own script stops its worker before its files change.
+                m.services([previous], "stop")
                 entry = dict(previous)
             else:
                 if manifest["server_folder"]:
@@ -428,7 +433,8 @@ def command(manager, args):
             entry.update(install_mode="release", state="updating" if previous else "installing", operation_pid=os.getpid(),
                          pending_release=release_record, name=manifest["name"], description=manifest["description"],
                          project_url=manifest["project_url"], dashboard_path=manifest["dashboard_path"],
-                         health_path=manifest["health_path"], assets=manifest["assets"], updated_at=m.now_utc())
+                         health_path=manifest["health_path"], assets=manifest["assets"], setup=manifest["setup"],
+                         updated_at=m.now_utc())
             m.apply_display_metadata(entry, manifest)
             m.write_entry(entry)
             receipt = os.path.join(temporary, "apply.json")
@@ -458,6 +464,7 @@ def command(manager, args):
                          branch="", files=files, release=release_record, updated_at=m.now_utc())
             m.write_entry(entry)
             m.ok(manifest["name"] + " server release " + doc["version"] + " installed.")
+            m.services([entry], "start")
     except (ValueError, KeyError, TypeError, OSError, RecursionError, zipfile.BadZipFile) as error:
         raise m.ModError(str(error))
 
