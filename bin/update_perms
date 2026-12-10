@@ -10,7 +10,10 @@ chown -R dwemer:www-data .
 
 # Keep shared write access without making every repository file executable.
 # Git tracks the owner's executable bit, so chmod -R 775 dirties every installed server.
-find . -type d -exec chmod 2775 {} +
+# The web root itself stays 2755: www-data must not add or replace server folders next to each
+# other, and ddistro_custom_mod refuses to place a direct server folder in a group-writable root.
+chmod 2755 .
+find . -mindepth 1 -type d -exec chmod 2775 {} +
 find . -type f -exec chmod ug+rw,o-rwx {} +
 
 # Keep logs readable/writable across dwemer + www-data processes.
