@@ -158,8 +158,11 @@ Each check has a two-second connection timeout, five-second total HTTP timeout, 
 
 ## Consumer socket (`ddistro_keys_api`)
 
-Local products in a sibling WSL distro (currently Reign's `ReignServer` distro) use global keys through one Unix
-socket at `/mnt/wsl/dwemerdistro-keys/keys.sock`, on WSL2's tmpfs shared by distros on the same kernel. There is no
+Local products (Reign, in this distro or in its own `ReignServer` distro) use global keys through one Unix
+socket at `/mnt/wsl/dwemerdistro-keys/keys.sock`, on WSL2's tmpfs shared by distros on the same kernel. Reign takes
+provider keys only from this store. When it runs here, `ddistro_reign prepare` (Reign install, update and repair) runs
+`ddistro_reign global-keys-enroll`: it registers a fresh `reign` token, stores it in `/etc/reignserver/global-keys.json`
+(root:dwemer 0640) and commits it, then starts the socket. A failure keeps the previous enrollment and only warns. There is no
 network listener, Windows exposure or interop. The directory must be root-owned and not group/other-writable or the
 server refuses to start; it never repairs an existing path.
 

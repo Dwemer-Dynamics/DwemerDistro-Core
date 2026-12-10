@@ -8,7 +8,7 @@ pidfile=/run/dwemerdistro-reign/server.pid
 command=${1:-status}
 if [ "$(id -u)" != 0 ]; then exec sudo "$0" "$@"; fi
 case "$command" in
-    prepare|configure-web|activate|start|stop|rollback|rollback-list|repair-permissions)
+    prepare|configure-web|activate|start|stop|rollback|rollback-list|repair-permissions|global-keys-enroll)
         exec 8>/run/lock/dwemerdistro-reign-runtime.lock
         flock -w 30 8 || { echo 'Another Reign runtime operation is running.' >&2; exit 75; }
         ;;
@@ -78,9 +78,67 @@ start() {
     return 1
 }
 
+# Connects Reign (running as dwemer in this distro) to Global API Keys, so it uses the distro's provider keys with no
+# manual step. Two-phase like Connect-GlobalKeys.ps1: a new token is staged beside any current one, stored in
+# /etc/reignserver/global-keys.json (root:dwemer 0640), then committed; a failure discards the stage and keeps any
+# previous enrollment. The token goes from register's stdout straight into the writer's stdin, never argv, env or logs.
+global_keys_enroll() {
+    local helper=/usr/local/bin/ddistro_keys_api output status stage
+    [ -x "$helper" ] || { echo 'Global API Keys helper is not installed; update DwemerDistro first.' >&2; return 1; }
+    set +e
+    output=$("$helper" register reign --providers openrouter,nano_gpt,atlascloud,ollama_cloud,custom_openai,openai,google,groq | python3 -I -c '
+import json, os, pwd, re, secrets, stat, sys
+raw = sys.stdin.buffer.read(4097)
+try:
+    reg = json.loads(raw) if len(raw) <= 4096 else None
+except ValueError:
+    reg = None
+if not isinstance(reg, dict) or reg.get("client") != "reign" or reg.get("socket") != "/mnt/wsl/dwemerdistro-keys/keys.sock" \
+        or not re.fullmatch(r"[A-Za-z0-9_-]{20,128}", str(reg.get("token"))) or not re.fullmatch(r"[0-9a-f]{16}", str(reg.get("stage"))):
+    sys.exit("Global API Keys registration was refused or invalid.")
+print(reg["stage"], flush=True)
+directory, path = "/etc/reignserver", "/etc/reignserver/global-keys.json"
+if not os.path.lexists(directory):
+    os.mkdir(directory, 0o755)
+for parent in ("/etc", directory):
+    info = os.lstat(parent)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        sys.exit(parent + " is not a root-owned directory; enrollment refused.")
+if os.path.lexists(path):
+    info = os.lstat(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0:
+        sys.exit("Existing global-keys.json is not a root-owned file; enrollment refused.")
+temp = path + "." + secrets.token_hex(8) + ".tmp"
+fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+try:
+    os.fchown(fd, 0, pwd.getpwnam("dwemer").pw_gid)
+    os.fchmod(fd, 0o640)
+    with os.fdopen(fd, "w") as handle:
+        json.dump({"schema": "reign-global-keys-v1", "client": "reign", "socket": reg["socket"], "token": reg["token"]}, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, path)
+finally:
+    if os.path.lexists(temp):
+        os.unlink(temp)
+print("stored")
+')
+    status=$?
+    set -e
+    stage=${output%%$'\n'*}
+    if [ "$status" != 0 ] || [ "${output#*$'\n'}" != stored ]; then
+        [[ "$stage" =~ ^[0-9a-f]{16}$ ]] && { "$helper" discard reign --stage "$stage" >/dev/null || true; }
+        echo 'Reign could not connect to Global API Keys; any previous connection still works.' >&2
+        return 1
+    fi
+    "$helper" commit reign --stage "$stage" >/dev/null || { echo "Reign stored the token but DwemerDistro did not confirm it." >&2; return 1; }
+    "$helper" ensure >/dev/null || { echo 'Reign is connected, but the Global API Keys socket did not start.' >&2; return 1; }
+    echo 'Reign is connected to Global API Keys.'
+}
+
 case "$command" in
     configure-web)
-        a2enmod proxy proxy_http >/dev/null
+        a2enmod proxy proxy_http headers >/dev/null
         if ! grep -Eq '^[[:space:]]*Listen[[:space:]]+([^:[:space:]]+:)?8089([[:space:]]|$)' /etc/apache2/ports.conf; then
             printf 'Listen 0.0.0.0:8089\n' >> /etc/apache2/ports.conf
         fi
@@ -95,6 +153,10 @@ EOF
     ProxyRequests Off
     # Reign's HTTP listener reads bodies directly; Apache must acknowledge Expect first.
     Proxy100Continue Off
+    # Reign's ingress refuses proxied requests without these; always overwritten, so a client cannot supply its own.
+    ProxyAddHeaders On
+    RequestHeader set X-Reign-Peer "expr=%{REMOTE_ADDR}"
+    RequestHeader set X-Reign-Host "expr=%{HTTP_HOST}"
     ProxyPass / http://127.0.0.1:5101/ timeout=300
     ProxyPassReverse / http://127.0.0.1:5101/
     ErrorLog ${APACHE_LOG_DIR}/reign_error.log
@@ -138,7 +200,10 @@ EOF
             touch "$python_root/.complete"
         fi
         "$python_root/bin/python" "$scripts/Prepare-LinuxRuntime.py" --model-directory "$model_root"
+        # Provider keys come only from Global API Keys; a failure here leaves the rest of the install working.
+        global_keys_enroll || echo 'Reign will have no provider keys until Global API Keys connects; rerun: ddistro_reign global-keys-enroll' >&2
         ;;
+    global-keys-enroll) global_keys_enroll ;;
     build)
         if ! command -v dotnet >/dev/null 2>&1 || ! dotnet --list-sdks | grep -q '^10\.'; then
             # Shared with the .NET 10 Runtime component: Microsoft's verified Debian feed, then the SDK package.
@@ -226,5 +291,5 @@ PY
         [ "$was_running" = 1 ] || stop
         echo 'Reign runtime activated and health checked; prior version retained.'
         ;;
-    *) echo 'Usage: ddistro_reign prepare|build|activate <validated-package>|rollback-list|rollback <version-id>|repair-permissions|start|stop|status' >&2; exit 64 ;;
+    *) echo 'Usage: ddistro_reign prepare|build|activate <validated-package>|rollback-list|rollback <version-id>|repair-permissions|global-keys-enroll|start|stop|status' >&2; exit 64 ;;
 esac
