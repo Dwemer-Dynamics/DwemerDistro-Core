@@ -669,9 +669,8 @@ if [ -x "$SERVER_MANAGER" ]; then
     "$SERVER_MANAGER" startup lorkhan || echo "WARNING: LORKHAN worker failed to start; check its log."
 fi
 
-# Uninstall removes current/, so only an activated runtime is started.
-if [ -x /var/www/html/ReignServer/runtime/current/ReignServer ]; then
-    /usr/local/bin/ddistro_reign start || echo "WARNING: Reign failed to start; check its log."
+if [ -x "$SERVER_MANAGER" ]; then
+    "$SERVER_MANAGER" start-services || echo "WARNING: An application service failed to start."
 fi
 
 if [ "$DIALECTIC_DATABASE_READY" -eq 1 ] && [ -d "/var/www/html/DialecticServer" ]; then
@@ -975,7 +974,7 @@ if runuser -u dwemer -- test -r /usr/local/bin/ddistro_lmstudio &&
    runuser -u dwemer -- test -x /usr/local/bin/ddistro_lmstudio; then
     runuser -u dwemer -- /usr/local/bin/ddistro_lmstudio shutdown
 fi
-if [ -x /usr/local/bin/ddistro_reign ]; then /usr/local/bin/ddistro_reign stop; fi
+if [ -x /usr/local/bin/ddistro_server ]; then /usr/local/bin/ddistro_server stop-services; fi
 if [ -x /etc/init.d/lorkhanserver-worker ]; then service lorkhanserver-worker stop; fi
 if [ -x /home/dwemer/higgs-tts/service.sh ]; then /home/dwemer/higgs-tts/service.sh stop; fi
 if [ -f /opt/mirthwood-echoes/current/echoes-runtime.py ]; then /usr/bin/python3 -I -B /opt/mirthwood-echoes/current/echoes-runtime.py web stop >/dev/null 2>&1 || true; fi
