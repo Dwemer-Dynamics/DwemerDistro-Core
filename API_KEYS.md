@@ -64,16 +64,21 @@ the refusal if the store is still not ready.
 
 `etc/shared-key-runtime.json` pins the ChimServer runtime bundle by source commit and SHA-256; `update.sh` installs it with `install_shared_keys --install-runtime` (runtime only). Afterwards run full setup once, from the launcher API Keys tab or `sudo /usr/local/bin/install_shared_keys`, to apply the schema and runtime permissions. There is no conversion step: the shared migration changes the schema only, existing encrypted keys stay encrypted and readable, and only newly saved or replaced keys are stored as plain text. Keep the existing encryption key while encrypted keys or older backups exist.
 
-## SOULKILLER saved connectors
+## Saved connectors (SOULKILLER, YEOMAN)
 
-After upgrading the server through migration 049, run `sudo ddistro_keys prepare-soulkiller`.
+KAGRENAC custom mods whose own migration owns `public.ex_saved_connectors` are saved-connector
+consumers: `soulkiller` (custom mod `edgerunner-ai-framework`, migration `049_saved_connectors`) and
+`yeoman` (custom mod `yeoman`, migration `009_saved_connectors`). After upgrading the server through
+that migration, run `sudo ddistro_keys prepare-soulkiller` or `sudo ddistro_keys prepare-yeoman`.
 Check the returned warnings. This root-only operation reads the installed server's database and
 folder from Core's custom-mod registry, preserves all other consumer entries, and grants `CONNECT`,
 schema `USAGE`, and column `SELECT` on
 `id`, `kind`, `driver`, `enabled` and `shared_key_id` on `public.ex_saved_connectors` to the shared
 metadata role. It creates no server schema and copies no credentials. `prepare-legacy` also
-includes this preparation; an absent or incomplete optional server produces a warning rather
-than stopping legacy setup. An untrusted registry or changed registered database is refused.
+includes this preparation for each product; an absent or incomplete optional server produces a
+warning rather than stopping legacy setup. An untrusted registry, a changed registered database or
+a database already registered for another consumer is refused. The consumer registry accepts these
+products only with a `custom_*` database of their own and exactly the `ex_saved_connectors` table.
 
 ## SYNTH (Fallout 4) references
 
@@ -131,7 +136,12 @@ For `llm` and `tts` the provider's stored kind must match. `stt` uses the STT pr
 only) accepts `openrouter`, `openai` or `custom_openai`, the keys for CHEVO's chat-completions vision
 drivers `openrouter`, `openai` and `local`.
 
-The shared bridge advertises `stt` and `saved_connector_binding`. STT accepts keys explicitly
+The shared bridge advertises `stt`, `saved_connector_binding`, `saved_connector_products` and
+`key_catalog`. With `saved_connector_products`, `DistroSharedKeys::bindSavedConnector($db, $keyId, $kind,
+$endpoint, $write, $product)` takes the saved-connector product id (`soulkiller` when omitted), and the
+caller's connection must be that product's registered database. With `key_catalog`,
+`DistroSharedKeys::keyCatalog()` lists the active global keys for any product's key picker as `key_id`,
+`provider`, `label` and `origin` only (`chevoKeyCatalog()` is the same list). STT accepts keys explicitly
 registered as `openai`, `deepgram`, `inworld` or `custom_openai`. These providers share the same
 credential across supported APIs. The bridge authorizes that capability before asking the pinned
 manager to check the stored provider kind, exact origin and current status. Other providers are

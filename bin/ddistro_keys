@@ -28,7 +28,12 @@ LOCK = Path('/run/lock/ddistro-shared-keys.lock')
 TABLES = ('core_api_badge', 'core_llm_connector', 'core_tts_connector')
 PRODUCTS = {'herika': 'CHIM legacy', 'stobe': 'STOBE', 'dialectic': 'Dialectic'}
 CUSTOM_MOD = '/usr/local/bin/ddistro_custom_mod'
-SOULKILLER = 'edgerunner-ai-framework'
+# KAGRENAC custom mods whose own migration owns public.ex_saved_connectors. Each is found only through its custom mod
+# registry entry, and preparation checks that its named migration is recorded before granting or registering it.
+SAVED_CONNECTOR_PRODUCTS = {
+    'soulkiller': {'mod': 'edgerunner-ai-framework', 'name': 'SOULKILLER', 'migration': '049_saved_connectors'},
+    'yeoman': {'mod': 'yeoman', 'name': 'YEOMAN', 'migration': '009_saved_connectors'},
+}
 # SYNTH (Fallout 4) is a native consumer: its migration Version20261116100000 owns this view, preparation only checks and grants it.
 SYNTH_DATABASE = 'synth'
 SYNTH_REFERENCES = 'synth_key_references'
@@ -93,14 +98,14 @@ BEGIN
     END IF;
 END $granted$;
 """
-# SOULKILLER migration 049 owns this table; preparation only checks it and grants these reference columns.
+# The product's own migration owns this table; preparation only checks it and grants these reference columns.
 SAVED_CONNECTOR_SQL = """DO $check$ BEGIN
     IF to_regclass('public.ex_schema_migrations') IS NULL OR to_regclass('public.ex_saved_connectors') IS NULL
         OR NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = to_regclass('public.ex_saved_connectors') AND relkind = 'r')
         OR (SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'ex_saved_connectors'
             AND (column_name, data_type) IN (('id','uuid'),('kind','text'),('driver','text'),('enabled','boolean'),('shared_key_id','uuid'))) <> 5
-        OR NOT EXISTS (SELECT 1 FROM public.ex_schema_migrations WHERE version = '049_saved_connectors') THEN
-        RAISE EXCEPTION 'Unsupported SOULKILLER saved connector schema';
+        OR NOT EXISTS (SELECT 1 FROM public.ex_schema_migrations WHERE version = '__MIGRATION__') THEN
+        RAISE EXCEPTION 'Unsupported saved connector schema';
     END IF;
 END $check$;
 GRANT CONNECT ON DATABASE __DATABASE__ TO __ROLE__;
@@ -113,7 +118,7 @@ class Refusal(Exception):
     pass
 
 
-class SoulkillerUnavailable(Refusal):
+class SavedConnectorUnavailable(Refusal):
     """An absent or incomplete optional installation must not stop legacy preparation."""
 
 
@@ -206,9 +211,10 @@ def registered():
     return value['products']
 
 
-def prepare_legacy(soulkiller_only=False, chevo_database=None):
+def prepare_legacy(saved_only=None, chevo_database=None):
     """Install nullable references and least-privilege CAS functions, then atomically register every participating DB.
-    A chevo_database is an explicit CHEVO enrollment: only that consumer is prepared, every other entry is kept."""
+    saved_only names one saved-connector product and a chevo_database is an explicit CHEVO enrollment: only that
+    consumer is prepared then, every other entry is kept."""
     chevo_only = chevo_database is not None
     ready = run('guard-ready', {})
     if not ready['ok']:
@@ -219,11 +225,11 @@ def prepare_legacy(soulkiller_only=False, chevo_database=None):
     role = env.get('CHIM_SHARED_DB_USER', '')
     if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,62}', role):
         raise Refusal('Shared database role is not configured')
-    if not soulkiller_only and not chevo_only:
+    if saved_only is None and not chevo_only:
         trusted_file(LEGACY_SQL)
     entries = {p['id']: p for p in registered()}
     warnings = []
-    for product in ([] if soulkiller_only or chevo_only else products()):
+    for product in ([] if saved_only is not None or chevo_only else products()):
         manifest = product['path'] / 'lib/core/shared_keys.json'
         if not manifest.is_file():
             warnings.append(PRODUCTS[product['id']] + ': update the shared-key adapter; existing keys remain unchanged')
@@ -241,7 +247,8 @@ def prepare_legacy(soulkiller_only=False, chevo_database=None):
     if chevo_only:
         chevo_prepared = prepare_chevo(role, env, entries, warnings, chevo_database)
     else:
-        soulkiller_prepared = prepare_soulkiller(role, entries, warnings)
+        saved_prepared = {product: prepare_saved_connectors(product, role, entries, warnings)
+                          for product in ([saved_only] if saved_only is not None else SAVED_CONNECTOR_PRODUCTS)}
         prepare_synth(role, entries, warnings)
         # Re-grants an enrolled CHEVO database only; enrollment itself is never implicit.
         prepare_chevo(role, env, entries, warnings, None)
@@ -272,28 +279,29 @@ def prepare_legacy(soulkiller_only=False, chevo_database=None):
     if chevo_only:
         prepared = chevo_prepared
     else:
-        prepared = not soulkiller_only or bool(soulkiller_prepared)
+        prepared = saved_only is None or bool(saved_prepared[saved_only])
     return {'ok': prepared, 'outcome': 'prepared' if prepared else 'not_prepared', 'warnings': warnings}
 
 
-def soulkiller_database():
-    """SOULKILLER's database from Core's root-owned custom mod registry, or None when it is not registered."""
+def saved_connector_database(product):
+    """A saved-connector product's database from Core's root-owned custom mod registry, or None when it is not registered."""
+    mod_id, name = SAVED_CONNECTOR_PRODUCTS[product]['mod'], SAVED_CONNECTOR_PRODUCTS[product]['name']
     if not Path(CUSTOM_MOD).exists() and not Path(CUSTOM_MOD).is_symlink():
-        raise SoulkillerUnavailable('SOULKILLER registry helper is not installed')
+        raise SavedConnectorUnavailable(name + ' registry helper is not installed')
     trusted_file(CUSTOM_MOD)
     spec = importlib.util.spec_from_loader('keys_custom_mod', importlib.machinery.SourceFileLoader('keys_custom_mod', CUSTOM_MOD))
     mods = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mods)
-    path = Path(mods.registry_path(SOULKILLER))
+    path = Path(mods.registry_path(mod_id))
     if not path.exists() and not path.is_symlink():
         return None
     trusted_file(path)
     for directory in path.parents:
         info = directory.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
-            raise Refusal('SOULKILLER registry is not trusted; existing keys and references are unchanged')
+            raise Refusal(name + ' registry is not trusted; existing keys and references are unchanged')
     try:
-        entry = mods.read_entry(SOULKILLER, include_unregistered=True)
+        entry = mods.read_entry(mod_id, include_unregistered=True)
         if entry.get('state') == mods.UNREGISTERED:
             return None
         folder = mods.checked_folder(entry)
@@ -301,43 +309,48 @@ def soulkiller_database():
         fd = os.open(os.path.join(folder, mods.MANIFEST_NAME), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                raise SoulkillerUnavailable('SOULKILLER manifest is not a regular file')
+                raise SavedConnectorUnavailable(name + ' manifest is not a regular file')
             manifest = mods.parse_manifest(handle.read(mods.MAX_MANIFEST_BYTES + 1))
     except (mods.ModError, OSError):
-        raise SoulkillerUnavailable('SOULKILLER installation is not ready; existing keys and references are unchanged') from None
+        raise SavedConnectorUnavailable(name + ' installation is not ready; existing keys and references are unchanged') from None
     database = entry.get('database')
-    if (entry.get('state') != 'ready' or manifest['id'] != SOULKILLER or not isinstance(database, str)
+    if (entry.get('state') != 'ready' or manifest['id'] != mod_id or not isinstance(database, str)
             or not re.fullmatch(r'custom_[a-z0-9_]{1,55}', database)):
-        raise SoulkillerUnavailable('SOULKILLER installation is not ready; existing keys and references are unchanged')
+        raise SavedConnectorUnavailable(name + ' installation is not ready; existing keys and references are unchanged')
     return database
 
 
-def prepare_soulkiller(role, entries, warnings):
-    """Grant the metadata role SOULKILLER's reference columns, then register its database. Never changes its schema."""
-    prior = entries.get('soulkiller')
+def prepare_saved_connectors(product, role, entries, warnings):
+    """Grant the metadata role a product's saved-connector reference columns, then register its database. Never changes its schema."""
+    name, migration = SAVED_CONNECTOR_PRODUCTS[product]['name'], SAVED_CONNECTOR_PRODUCTS[product]['migration']
+    prior = entries.get(product)
     try:
-        database = soulkiller_database()
-    except SoulkillerUnavailable as error:
+        database = saved_connector_database(product)
+    except SavedConnectorUnavailable as error:
         warnings.append(str(error) + '; existing references stay protected' if prior else str(error))
         return
     if database is None:
         if prior:
             # Keep guarding references that may still exist; never unregister them implicitly.
-            warnings.append('SOULKILLER is not registered; its existing shared-key references stay protected')
+            warnings.append(name + ' is not registered; its existing shared-key references stay protected')
         return
     if prior and prior['database'] != database:
         raise Refusal('A registered server database changed; preserve and repair its existing references first')
+    # The deletion guard scans each registered database once per product; two products may never share one.
+    if any(entry.get('database') == database for other, entry in entries.items() if other != product):
+        raise Refusal('This database belongs to another registered consumer; existing keys and references are unchanged')
     try:
         sql(database, 'BEGIN; SET LOCAL lock_timeout=2000; SET LOCAL statement_timeout=10000;\n'
-            + SAVED_CONNECTOR_SQL.replace('__DATABASE__', '"' + database + '"').replace('__ROLE__', '"' + role + '"') + '\nCOMMIT;')
+            + SAVED_CONNECTOR_SQL.replace('__DATABASE__', '"' + database + '"').replace('__ROLE__', '"' + role + '"')
+            .replace('__MIGRATION__', migration) + '\nCOMMIT;')
         if not run('guard-ready', {'database': database})['ok']:
-            raise Refusal('SOULKILLER metadata role cannot read saved connectors')
+            raise Refusal(name + ' metadata role cannot read saved connectors')
     except Refusal:
         # A registered database that can no longer be scanned keeps its entry, so deletion fails closed.
-        warnings.append('SOULKILLER saved connectors are unavailable; existing references stay protected' if prior
-                        else 'SOULKILLER: migration 049 and shared metadata access are required; existing keys remain unchanged')
+        warnings.append(name + ' saved connectors are unavailable; existing references stay protected' if prior
+                        else name + ': migration ' + migration + ' and shared metadata access are required; existing keys remain unchanged')
         return
-    entries['soulkiller'] = {'id': 'soulkiller', 'database': database, 'tables': ['ex_saved_connectors']}
+    entries[product] = {'id': product, 'database': database, 'tables': ['ex_saved_connectors']}
     return True
 
 
@@ -638,9 +651,9 @@ def run(verb, payload):
     if verb == 'sync':
         # Older updater hooks remain valid. Shared references resolve at call time; copying is retired.
         return {'ok': True, 'outcome': 'references_only', 'warnings': []}
-    if verb in ('prepare-legacy', 'prepare-soulkiller'):
+    if verb in ('prepare-legacy', 'prepare-soulkiller', 'prepare-yeoman'):
         with migration_lock():
-            return prepare_legacy(soulkiller_only=verb == 'prepare-soulkiller')
+            return prepare_legacy(saved_only=None if verb == 'prepare-legacy' else verb[len('prepare-'):])
     if verb == 'prepare-chevo':
         if not isinstance(payload, dict) or set(payload) != {'database'} or not isinstance(payload['database'], str):
             raise Refusal('Invalid CHEVO enrollment request')
@@ -685,7 +698,7 @@ def main(argv):
     try:
         if os.geteuid() != 0 or len(argv) != 2:
             raise Refusal('Root-local operation required')
-        raw = sys.stdin.buffer.read(16385) if argv[1] not in ('status', 'native-status', 'global-status', 'check-ready', 'sync', 'prepare-legacy', 'prepare-soulkiller') else b'{}'
+        raw = sys.stdin.buffer.read(16385) if argv[1] not in ('status', 'native-status', 'global-status', 'check-ready', 'sync', 'prepare-legacy', 'prepare-soulkiller', 'prepare-yeoman') else b'{}'
         if len(raw) > 16384:
             raise Refusal('Request too large')
         response = run(argv[1], json.loads(raw))

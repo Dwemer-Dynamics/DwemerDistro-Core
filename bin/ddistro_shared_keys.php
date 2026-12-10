@@ -13,9 +13,11 @@ final class DistroSharedKeys {
     public const REGISTRY = '/etc/dwemer/shared-key-consumers.json';
     /**
      * Callers check this before relying on STT resolution or guarded saved-connector binding. chevo_badge_binding is
-     * CHEVO's whole contract: bindChevoBadge, resolveChevo (including itt) and chevoKeyCatalog.
+     * CHEVO's whole contract: bindChevoBadge, resolveChevo (including itt) and chevoKeyCatalog. saved_connector_products
+     * means bindSavedConnector() takes the product id of any SAVED_CONNECTOR_PRODUCTS entry; key_catalog means
+     * keyCatalog() lists key metadata for any product's key picker.
      */
-    public const CAPABILITIES = ['stt', 'saved_connector_binding', 'chevo_badge_binding'];
+    public const CAPABILITIES = ['stt', 'saved_connector_binding', 'chevo_badge_binding', 'saved_connector_products', 'key_catalog'];
     /**
      * Providers whose key may also serve speech-to-text, at the key's own exact origin. The manager keeps one immutable
      * kind per provider; STT reuses that stored kind only for these providers, never by retrying llm/tts or by label.
@@ -29,6 +31,8 @@ final class DistroSharedKeys {
     public const ITT_PROVIDERS = ['openrouter', 'openai', 'custom_openai'];
     private const LEGACY = ['herika' => 'CHIM legacy', 'stobe' => 'STOBE', 'dialectic' => 'Dialectic'];
     private const SAVED_CONNECTORS = 'ex_saved_connectors';
+    /** KAGRENAC custom mods whose own migration owns public.ex_saved_connectors in their custom_* database. */
+    private const SAVED_CONNECTOR_PRODUCTS = ['soulkiller' => 'SOULKILLER', 'yeoman' => 'YEOMAN'];
     /** SYNTH publishes the shared keys its connectors use through this view of its own database (migration Version20261116100000). */
     private const SYNTH_REFERENCES = 'synth_key_references';
     private const SYNTH_DATABASE = 'synth';
@@ -87,7 +91,7 @@ final class DistroSharedKeys {
         foreach (self::registeredProducts($storeIdentity) as $product) {
             $connection = self::connect($product['database']);
             try {
-                if ($product['id'] === 'soulkiller') {
+                if (isset(self::SAVED_CONNECTOR_PRODUCTS[$product['id']])) {
                     // Saved connectors use UUID ids; disabled records still count, so deletion never strands them.
                     $query = 'SELECT id::text AS id, kind, driver, enabled, shared_key_id::text FROM public.'
                         . self::SAVED_CONNECTORS . ' WHERE shared_key_id IS NOT NULL'
@@ -95,8 +99,9 @@ final class DistroSharedKeys {
                     foreach (self::boundedRows($connection, $query, $keyId) as $row) {
                         $enabled = $row['enabled'] === 't';
                         $usage[] = ['key_id' => $row['shared_key_id'], 'connection_id' => $row['id'],
-                            'label' => 'SOULKILLER: ' . $row['driver'] . ' (' . $row['kind'] . ($enabled ? '' : ', disabled') . ')',
-                            'status' => $enabled ? 'active' : 'disabled', 'product' => 'soulkiller', 'table' => self::SAVED_CONNECTORS];
+                            'label' => self::SAVED_CONNECTOR_PRODUCTS[$product['id']] . ': ' . $row['driver'] . ' (' . $row['kind']
+                                . ($enabled ? '' : ', disabled') . ')',
+                            'status' => $enabled ? 'active' : 'disabled', 'product' => $product['id'], 'table' => self::SAVED_CONNECTORS];
                     }
                     continue;
                 }
@@ -164,7 +169,8 @@ final class DistroSharedKeys {
     }
 
     /**
-     * SOULKILLER saved connectors: run $write() while the shared key row is share-locked, so a concurrent delete either
+     * Saved connectors of $product (a SAVED_CONNECTOR_PRODUCTS id; SOULKILLER when omitted, for callers that predate
+     * saved_connector_products): run $write() while the shared key row is share-locked, so a concurrent delete either
      * waits and then sees the committed reference or wins and nothing is written. $write must run one autocommitted
      * statement on $db that stores $keyId in the record, and return that record's UUID (null when nothing was written).
      * $db must be idle: a caller transaction would commit after this lock is released, invisible to the delete scan.
@@ -172,9 +178,10 @@ final class DistroSharedKeys {
      * missing, revoked, kind_mismatch, origin_mismatch, unsupported, conflict. Guard readability is checked before
      * writing, so a failed post-commit read never misreports a completed write as a retryable failure. Never performs HTTP.
      */
-    public static function bindSavedConnector(\PgSql\Connection $db, string $keyId, string $kind, string $endpoint, callable $write): array {
+    public static function bindSavedConnector(\PgSql\Connection $db, string $keyId, string $kind, string $endpoint, callable $write,
+        string $product = 'soulkiller'): array {
         try {
-            if (!in_array($kind, ['llm', 'tts', 'stt'], true)) {
+            if (!in_array($kind, ['llm', 'tts', 'stt'], true) || !isset(self::SAVED_CONNECTOR_PRODUCTS[$product])) {
                 throw new RuntimeException();
             }
             [$keys, $origin] = self::manager($kind, $endpoint);
@@ -186,7 +193,7 @@ final class DistroSharedKeys {
                 $found = $keys->getKey($keyId)['outcome'];
                 return [$found === 'found' ? 'unsupported' : $found, null];
             };
-            return self::bindReference('soulkiller', [self::SAVED_CONNECTORS], $db, $keys, $keyId, $origin, null, $authorize, $write);
+            return self::bindReference($product, [self::SAVED_CONNECTORS], $db, $keys, $keyId, $origin, null, $authorize, $write);
         } catch (Throwable) {
             throw new RuntimeException('Shared API key binding unavailable');
         }
@@ -237,11 +244,16 @@ final class DistroSharedKeys {
         }
     }
 
+    /** CHEVO key picker: keyCatalog() under CHEVO's original name. */
+    public static function chevoKeyCatalog(): array {
+        return self::keyCatalog();
+    }
+
     /**
-     * CHEVO key picker: metadata of the active global keys, each key_id, provider, label and origin only. Never reads a
+     * Key picker: metadata of the active global keys, each key_id, provider, label and origin only. Never reads a
      * secret, a masked preview or any diagnostic; any failure throws one fixed message. Never performs HTTP.
      */
-    public static function chevoKeyCatalog(): array {
+    public static function keyCatalog(): array {
         try {
             self::loadRuntime();
             $listed = ApiKeyManager::fromEnvironment()->listKeys();
@@ -443,21 +455,26 @@ final class DistroSharedKeys {
         }
         $products = [];
         foreach ($registry['products'] as $product) {
-            if (!is_array($product) || !in_array($product['id'] ?? null, [...array_keys(self::LEGACY), 'soulkiller', 'synth', 'chevo'], true)
+            if (!is_array($product) || !in_array($product['id'] ?? null,
+                    [...array_keys(self::LEGACY), ...array_keys(self::SAVED_CONNECTOR_PRODUCTS), 'synth', 'chevo'], true)
                 || !is_string($product['database'] ?? null)
                 || preg_match('/^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/D', $product['database']) !== 1
                 || isset($products[$product['id']])) {
                 throw new RuntimeException('Shared key usage is unavailable');
             }
             $tables = $product['tables'] ?? ['core_api_badge'];
-            $allowed = match ($product['id']) {
-                'soulkiller' => [self::SAVED_CONNECTORS],
+            $saved = isset(self::SAVED_CONNECTOR_PRODUCTS[$product['id']]);
+            $allowed = $saved ? [self::SAVED_CONNECTORS] : match ($product['id']) {
                 'synth' => [self::SYNTH_REFERENCES],
                 'chevo' => [self::CHEVO_REFERENCES],
                 default => ['core_api_badge', 'core_llm_connector', 'core_tts_connector'],
             };
             if (!is_array($tables) || count($tables) > 3 || count(array_unique($tables)) !== count($tables)
-                || array_diff($tables, $allowed) !== [] || (in_array($product['id'], ['soulkiller', 'synth', 'chevo'], true) && $tables !== $allowed)) {
+                || array_diff($tables, $allowed) !== [] || (($saved || in_array($product['id'], ['synth', 'chevo'], true)) && $tables !== $allowed)) {
+                throw new RuntimeException('Shared key usage is unavailable');
+            }
+            // Saved-connector products live in their own custom mod database, the one preparation read from Core's registry.
+            if ($saved && preg_match('/^custom_[a-z0-9_]{1,55}$/D', $product['database']) !== 1) {
                 throw new RuntimeException('Shared key usage is unavailable');
             }
             if ($product['id'] === 'synth' && $product['database'] !== self::SYNTH_DATABASE) {
@@ -473,6 +490,11 @@ final class DistroSharedKeys {
         }
         if (isset($products['chevo']) && count(array_keys(array_column($products, 'database'), $products['chevo']['database'], true)) !== 1) {
             throw new RuntimeException('Shared key usage is unavailable');
+        }
+        foreach (array_intersect_key($products, self::SAVED_CONNECTOR_PRODUCTS) as $product) {
+            if (count(array_keys(array_column($products, 'database'), $product['database'], true)) !== 1) {
+                throw new RuntimeException('Shared key usage is unavailable');
+            }
         }
         return array_values($products);
     }
