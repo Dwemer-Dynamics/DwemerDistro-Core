@@ -25,26 +25,29 @@ The older native and advanced connection/import operations remain available for 
 
 ## Rollout
 
-### PostgreSQL 17 bundle
+### Ollama Cloud bundle
 
-The pin uses ChimServer commit `804e501154de8353da50c05872700809499a0f31`, which includes
-reviewed shared-store manifests for PostgreSQL 15 and 17. It does not enable the separate
-ChimServer application schema on PostgreSQL 17. Existing keys and the installer SQL are unchanged.
+The pin uses ChimServer commit `db15a14f6c28cf3c1235ed5989cfc07aa4f84251`, which adds the fixed-origin
+provider `ollama_cloud` (`https://ollama.com:443`) with shared migration `Version20261210100001`. The
+installer SQL keeps every earlier statement and replaces only the final pair of provider checks with
+that migration's. Existing keys are unchanged.
 
 Reproduce the code-only artifact with:
 
 ```sh
-python3 tools/build_shared_key_runtime.py /path/to/ChimServer \
-  dwemer-shared-keys-3513d9a5bede.tar.gz dwemer-shared-keys-804e501154de.tar.gz
+python3 tools/build_shared_key_runtime.py /path/to/ChimServer   dwemer-shared-keys-804e501154de.tar.gz dwemer-shared-keys-db15a14f6c28.tar.gz
 ```
 
-The previous archive must match its published checksum. The builder reads canonical Git blobs,
-keeps the verified previous installer SQL, and refuses changed shared migrations. It never reads
-an installed database, configuration or encryption key. The resulting SHA-256 is
-`17605cad8fb79b216d9854a0859924828657caa364d34d6a10a8a605aecdcf35`.
+The previous archive must match its published checksum
+(`17605cad8fb79b216d9854a0859924828657caa364d34d6a10a8a605aecdcf35`). The builder reads canonical Git
+blobs and refuses any shared migration change other than the one new migration. It never reads an
+installed database, configuration or encryption key. The resulting SHA-256 is
+`cc13d49dc1e9eff87a3e284a035fcb34d2ae2d9ead80a5ada313556e446f672c`.
 
-Release prerequisite: publish that exact artifact under `shared-keys-804e501154de` before
-merging the new pin. Preparing this change does not publish the release asset.
+Release prerequisite: publish that exact artifact under `shared-keys-db15a14f6c28` before
+merging the new pin. Preparing this change does not publish the release asset. After updating,
+run full setup once (launcher API Keys tab or `sudo /usr/local/bin/install_shared_keys`) so the
+store accepts Ollama Cloud keys.
 
 `sudo ddistro_keys check-ready` verifies an existing store through the runtime account, without
 setup, provider requests or returned key metadata. An unconfigured fresh image is allowed;
@@ -150,7 +153,7 @@ entry: recover that database or inspect and repair its references before changin
 
 The small Test button checks the saved global key with one read-only GET. It is disabled for unsaved replacement input; save first. The server compares the saved revision before checking. Check results are temporary UI state and never change key records or assignments.
 
-Supported authentication checks: OpenRouter, OpenAI, Inworld, Deepgram, Google, ElevenLabs, Replicate, Cartesia, Groq and DeepL (official Free/Pro origins). Custom OpenAI-compatible services may return Reachable, which does not prove authentication. Azure, Nano-GPT, Ploofy and unsupported origins have no quick check. Disabled buttons explain why.
+Supported authentication checks: OpenRouter, OpenAI, Inworld, Deepgram, Google, ElevenLabs, Replicate, Cartesia, Groq, Ollama Cloud and DeepL (official Free/Pro origins). Ollama Cloud's model lists answer without a key, so its check is an empty POST to its read-only signed-in account lookup. Custom OpenAI-compatible services may return Reachable, which does not prove authentication. Azure, Nano-GPT, Ploofy and unsupported origins have no quick check. Disabled buttons explain why.
 
 Each check has a two-second connection timeout, five-second total HTTP timeout, 128 KiB response limit, no retries/redirects/proxies, verified TLS, and exact saved-origin binding. Keys travel only in provider-specific headers. No generation, model invocation or speech synthesis occurs. Accepted confirms the read-only request was accepted, not model access. HTTP 401/403 reports Rejected (authentication or permission); 429 reports Rate limited; network, timeout, malformed response and other errors report Check failed. Response bodies and curl diagnostics never reach the UI or logs.
 
