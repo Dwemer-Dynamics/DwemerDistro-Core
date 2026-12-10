@@ -661,6 +661,9 @@ echo "Starting Apache/PHP/PGSQL Server"
 /etc/init.d/apache2 restart &>/dev/null
 /etc/init.d/postgresql restart
 
+# Custom mod workers (setup.service_script), after Apache and PostgreSQL; each runs as dwemer.
+/usr/local/bin/ddistro_custom_mod start-services || echo "WARNING: A custom mod service needs attention; see /var/log/dwemerdistro-custom-mods/. Official servers are unaffected."
+
 # Start the queue worker after the database restart so it can claim dialogue jobs.
 if [ -x "$SERVER_MANAGER" ]; then
     "$SERVER_MANAGER" startup lorkhan || echo "WARNING: LORKHAN worker failed to start; check its log."

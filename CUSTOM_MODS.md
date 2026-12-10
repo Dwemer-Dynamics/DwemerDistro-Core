@@ -30,7 +30,8 @@ loader, loader_path, executable_sha256, enable_in_game. Distribution has server/
 selections: root (default `.`), include and exclude lists. The client also has install
 {profile: "game-directory", path, config_path}. That profile places files beneath a
 selected game folder and writes private Kagrenac JSON pairing. It is not evidence that
-the native engine adapter works. There are no manifest shell commands or elevated hooks.
+the native engine adapter works. There are no elevated hooks; the only manifest shell
+script is the optional `setup.service_script`, run as dwemer (see [Mod services](#mod-services)).
 KAGRENAC's `docs/PUBLISHING.md` specifies the glob rules and publishing commands.
 
 Optional top-level features (up to 16 short strings) and testing (summary/evidence_path)
@@ -84,6 +85,8 @@ ddistro_custom_mod branches <id> [--branch <name>] --json  # root; refresh offer
 ddistro_custom_mod switch <id> --branch <name> --expect-commit <sha>   # root
 ddistro_custom_mod backup <id>                            # root
 ddistro_custom_mod unregister <id>                        # root; keeps files and database
+ddistro_custom_mod start-services [<id>]                  # root; start mod workers (setup.service_script)
+ddistro_custom_mod stop-services [<id>]                   # root; stop them
 ddistro_custom_mod setup-web                              # root; shared loopback listener
 ddistro_custom_mod setup-web --protect-project <id>       # root; opt a project folder into source denials
 ddistro_custom_mod setup-web --protect-root <Name>Server  # root; the same for /var/www/html/<Name>Server
@@ -96,7 +99,8 @@ ddistro_custom_mod migrate-root <id> --drop-legacy-url    # root; retire the old
 All custom mods share one loopback Apache listener, `CUSTOM_MODS_PORT` in the root-owned
 `/etc/dwemerdistro_services.conf` (default `19000`, allowed `19000`-`19999`). Each mod
 gets its own path (`/custom-mods/<id>/`) and its own database; there are no per-mod
-ports, daemons, or automatic port allocation. Official server ports (`8081`, `8083`,
+ports or automatic port allocation. A mod's own background worker runs only through
+`setup.service_script` (see [Mod services](#mod-services)). Official server ports (`8081`, `8083`,
 `8088`, and the rest) and their Apache sites are unchanged. A manually installed
 `/var/www/html/ExampleServer` is served on the same port at `/ExampleServer`.
 
@@ -331,6 +335,7 @@ fields are rejected.
 | `setup.config_template` | Tracked `.php` file. It must contain `'<token_placeholder>'` and `'<database_placeholder>'` exactly once each, as quoted PHP strings. |
 | `setup.config_path` | Untracked private `.php` file. A repository that tracks it is rejected. |
 | `setup.migrate_script` | Tracked `.php` script, safe to run repeatedly. It reads `config_path` and exits non-zero on failure. |
+| `setup.service_script` | Optional tracked `.sh` file (same path rules) that starts and stops the mod's own background worker. The only optional `setup` key. See [Mod services](#mod-services). |
 | `branches` | Optional `{"default": "main", "allowed": ["main", "dev", "unstable"]}`. At most 10 branch names; `default` must be in `allowed`. See below. |
 | `server_folder` | Optional `"<Name>Server"`: install directly in `/var/www/html/<Name>Server`. See [Direct server folders](#direct-server-folders). |
 | `assets` | Optional `{"icon": "...", "banner": "..."}`; either key may be left out. Each is a relative path (same rules as above) to a tracked `.png`, `.jpg`, or `.jpeg` file. URLs are not accepted. |
@@ -431,6 +436,51 @@ Install, Update, and branch switching first require the shared PHP security upda
   the same name is still refused and never adopted.
 - Entries left `installing`/`updating` by a manager run that no longer holds the lock are
   reported as needing attention; **Update** retries.
+
+## Mod services
+
+A mod that needs a background worker in the distro declares one optional setup field:
+
+```json
+"setup": { "...": "...", "service_script": "scripts/service.sh" }
+```
+
+The path follows the same rules as the other setup paths and must be a tracked file (in a
+version 2 release, a file of the server package). Keep it in a source folder such as
+`scripts/`, which the protected routes do not serve. Install, update, switch and release
+update record it in the registry entry, so startup never reads the manifest again.
+
+```bash
+sudo ddistro_custom_mod start-services [<id>]   # each ready mod (or one), with "start"
+sudo ddistro_custom_mod stop-services [<id>]    # each registered mod (or one), with "stop"
+```
+
+- **Startup.** `start_env` runs `start-services` after `setup-web`, Apache and PostgreSQL
+  are up. A failure prints a warning; official servers still start.
+- **How it runs.** root checks that the registered folder is a plain folder reached without
+  links and that the script is a regular file inside it (no link at any step). It then runs
+  `bash <service_script> start` (or `stop`) as `dwemer`, never root, with the mod folder as
+  the working folder and a minimal environment (`PATH`, `LANG`, `LC_ALL`, `HOME`). Mods
+  without the field are skipped; `start` skips a mod that is not `ready`.
+- **Return quickly.** The script must start (or stop) its worker and exit within 60 seconds,
+  for example with `nohup ... &` or `setsid` and a PID file. A script that runs longer is
+  stopped and counted as failed. Starting must be safe when the worker already runs.
+- **Logs.** The script's output (stdout and stderr) is appended to
+  `/var/log/dwemerdistro-custom-mods/<id>.log`, preceded by a timestamped `start`/`stop`
+  line. root owns the folder (`0755`) and the file (`0640`, readable by the dwemer group),
+  so a mod cannot replace its log with a link.
+- **Results.** Each mod gets an `[OK]` or `[FAIL]` line. One failing mod never stops the
+  others; the command exits non-zero if any failed.
+- **Lifecycle.** Update, switch and release update stop the worker with the installed
+  code's script just before the code changes, and start it with the new script once health
+  passes. If a switch is rolled back, or an update is refused after the stop, the previous
+  code's worker is started again. Install, release install and restore start it once the mod
+  is `ready`. Unregister stops it. A service failure is reported but does not fail these
+  operations. After a failed update the worker stays stopped until **Update** succeeds.
+
+Mods must never edit `/etc/wsl.conf`, `start_env` or other distro files to start a worker.
+That counts as hand-editing the distro and blocks its OS maintenance, which refuses a
+changed `[boot]` command. Use `setup.service_script` instead.
 
 ## Registry and permissions
 

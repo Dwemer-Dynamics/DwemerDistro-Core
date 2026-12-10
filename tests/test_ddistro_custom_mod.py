@@ -299,6 +299,20 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaises(mod.ModError):
             mod.parse_manifest(manifest(setup=setup))
 
+    def test_optional_service_script(self):
+        self.assertNotIn("service_script", mod.parse_manifest(manifest())["setup"])
+        parsed = mod.parse_manifest(manifest(setup=dict(MANIFEST["setup"], service_script="scripts/service.sh")))
+        self.assertEqual(parsed["setup"]["service_script"], "scripts/service.sh")
+        self.assertIn("scripts/service.sh", mod.validate_tree(TREE + [("100755", "blob", "scripts/service.sh")], parsed))
+        with self.assertRaises(mod.ModError):
+            mod.validate_tree(TREE, parsed)  # untracked
+        for bad in ("scripts/service.php", "service", "/etc/service.sh", "../service.sh", "scripts/../x.sh",
+                    "scripts/.service.sh", "", 7):
+            with self.assertRaises(mod.ModError, msg=bad):
+                mod.parse_manifest(manifest(setup=dict(MANIFEST["setup"], service_script=bad)))
+        with self.assertRaises(mod.ModError):
+            mod.parse_manifest(manifest(setup=dict(MANIFEST["setup"], start_command="scripts/service.sh")))
+
     def test_optional_assets(self):
         self.assertEqual(mod.parse_manifest(manifest())["assets"], {})
         parsed = mod.parse_manifest(manifest(assets={"icon": "ui/images/icon.png", "banner": "ui/b.JPEG"}))
@@ -1420,6 +1434,40 @@ class RegistryLifecycleTests(unittest.TestCase):
                 os.path.islink = saved_islink
         finally:
             mod.run = saved
+
+    def test_start_services_runs_only_declared_scripts_as_the_app_user(self):
+        if os.name == "nt":
+            self.skipTest("needs O_NOFOLLOW")
+        self.assertIsNone(mod.parse_args(["start-services"])["id"])
+        self.assertEqual(mod.parse_args(["stop-services", "example-server"])["id"], "example-server")
+        folder = mod.MOD_ROOT + "/example-server"
+        os.makedirs(folder + "/scripts")
+        with open(folder + "/scripts/service.sh", "w") as handle:
+            handle.write("#!/bin/bash\n")
+        with_script = self.entry()
+        with_script["setup"] = dict(with_script["setup"], service_script="scripts/service.sh")
+        without = dict(self.entry(), id="other-mod", folder=mod.MOD_ROOT + "/other-mod")
+        calls = []
+
+        class Result:
+            returncode = 0
+        saved = (mod.run, mod.open_service_log)
+        log = os.path.join(self.temp.name, "service.log")
+        mod.run = lambda command, **kwargs: calls.append((command, kwargs)) or Result()
+        mod.open_service_log = lambda mod_id: os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
+        try:
+            self.assertEqual(mod.services([without, with_script, dict(with_script, state="failed")], "start"), 0)
+            self.assertEqual(len(calls), 1)
+            command, kwargs = calls[0]
+            self.assertEqual(command[-3:], ["bash", "scripts/service.sh", "start"])
+            self.assertEqual((kwargs["user"], kwargs["cwd"]), (mod.APP_USER, folder))
+            # A linked script is refused, counted as failed, and never run.
+            os.unlink(folder + "/scripts/service.sh")
+            os.symlink("/bin/true", folder + "/scripts/service.sh")
+            self.assertEqual(mod.services([with_script], "stop"), 1)
+            self.assertEqual(len(calls), 1)
+        finally:
+            mod.run, mod.open_service_log = saved
 
 
 class ReleasePackageTests(unittest.TestCase):
