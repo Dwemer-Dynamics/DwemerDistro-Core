@@ -138,7 +138,7 @@ print("stored")
 
 case "$command" in
     configure-web)
-        a2enmod proxy proxy_http >/dev/null
+        a2enmod proxy proxy_http headers >/dev/null
         if ! grep -Eq '^[[:space:]]*Listen[[:space:]]+([^:[:space:]]+:)?8089([[:space:]]|$)' /etc/apache2/ports.conf; then
             printf 'Listen 0.0.0.0:8089\n' >> /etc/apache2/ports.conf
         fi
@@ -153,6 +153,10 @@ EOF
     ProxyRequests Off
     # Reign's HTTP listener reads bodies directly; Apache must acknowledge Expect first.
     Proxy100Continue Off
+    # Reign's ingress refuses proxied requests without these; always overwritten, so a client cannot supply its own.
+    ProxyAddHeaders On
+    RequestHeader set X-Reign-Peer "expr=%{REMOTE_ADDR}"
+    RequestHeader set X-Reign-Host "expr=%{HTTP_HOST}"
     ProxyPass / http://127.0.0.1:5101/ timeout=300
     ProxyPassReverse / http://127.0.0.1:5101/
     ErrorLog ${APACHE_LOG_DIR}/reign_error.log
