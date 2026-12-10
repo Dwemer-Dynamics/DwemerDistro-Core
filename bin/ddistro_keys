@@ -247,7 +247,7 @@ def prepare_legacy(saved_only=None, chevo_database=None):
     if chevo_only:
         chevo_prepared = prepare_chevo(role, env, entries, warnings, chevo_database)
     else:
-        saved_prepared = {product: prepare_saved_connectors(product, role, entries, warnings)
+        saved_prepared = {product: prepare_saved_connectors(product, role, entries, warnings, strict=saved_only is not None)
                           for product in ([saved_only] if saved_only is not None else SAVED_CONNECTOR_PRODUCTS)}
         prepare_synth(role, entries, warnings)
         # Re-grants an enrolled CHEVO database only; enrollment itself is never implicit.
@@ -320,8 +320,9 @@ def saved_connector_database(product):
     return database
 
 
-def prepare_saved_connectors(product, role, entries, warnings):
-    """Grant the metadata role a product's saved-connector reference columns, then register its database. Never changes its schema."""
+def prepare_saved_connectors(product, role, entries, warnings, strict=False):
+    """Grant the metadata role a product's saved-connector reference columns, then register its database. Never changes its schema.
+    strict (an explicit prepare-<product>) refuses a database of another consumer; otherwise that product is skipped with a warning."""
     name, migration = SAVED_CONNECTOR_PRODUCTS[product]['name'], SAVED_CONNECTOR_PRODUCTS[product]['migration']
     prior = entries.get(product)
     try:
@@ -338,7 +339,11 @@ def prepare_saved_connectors(product, role, entries, warnings):
         raise Refusal('A registered server database changed; preserve and repair its existing references first')
     # The deletion guard scans each registered database once per product; two products may never share one.
     if any(entry.get('database') == database for other, entry in entries.items() if other != product):
-        raise Refusal('This database belongs to another registered consumer; existing keys and references are unchanged')
+        if strict:
+            raise Refusal('This database belongs to another registered consumer; existing keys and references are unchanged')
+        # Update Distro must still re-grant the other consumers; this product stays as it was.
+        warnings.append(name + ': its database belongs to another registered consumer, so it was skipped; existing keys and references are unchanged')
+        return
     try:
         sql(database, 'BEGIN; SET LOCAL lock_timeout=2000; SET LOCAL statement_timeout=10000;\n'
             + SAVED_CONNECTOR_SQL.replace('__DATABASE__', '"' + database + '"').replace('__ROLE__', '"' + role + '"')

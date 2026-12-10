@@ -77,8 +77,11 @@ schema `USAGE`, and column `SELECT` on
 metadata role. It creates no server schema and copies no credentials. `prepare-legacy` also
 includes this preparation for each product; an absent or incomplete optional server produces a
 warning rather than stopping legacy setup. An untrusted registry, a changed registered database or
-a database already registered for another consumer is refused. The consumer registry accepts these
+a database already registered for another consumer is refused by `prepare-<product>`; `prepare-legacy`
+only warns and skips that product. The consumer registry accepts these
 products only with a `custom_*` database of their own and exactly the `ex_saved_connectors` table.
+Rolling Core back to a version without `yeoman` after YEOMAN enrolled makes the older bridge reject the
+whole registry, so key usage and deletion fail closed for every product until Core is updated again.
 
 ## SYNTH (Fallout 4) references
 
