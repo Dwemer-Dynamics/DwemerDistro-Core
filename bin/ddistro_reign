@@ -86,7 +86,7 @@ global_keys_enroll() {
     local helper=/usr/local/bin/ddistro_keys_api output status stage
     [ -x "$helper" ] || { echo 'Global API Keys helper is not installed; update DwemerDistro first.' >&2; return 1; }
     set +e
-    output=$("$helper" register reign --providers openrouter,nano_gpt,atlascloud,custom_openai,openai,google,groq | python3 -I -c '
+    output=$("$helper" register reign --providers openrouter,nano_gpt,atlascloud,ollama_cloud,custom_openai,openai,google,groq | python3 -I -c '
 import json, os, pwd, re, secrets, stat, sys
 raw = sys.stdin.buffer.read(4097)
 try:
