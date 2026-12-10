@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rebuild the reviewed PostgreSQL 17 key library from Git blobs and the verified prior bundle."""
+"""Rebuild the reviewed shared key library from Git blobs and the verified prior bundle."""
 import argparse
 import gzip
 import hashlib
@@ -9,13 +9,15 @@ from pathlib import Path
 import subprocess
 import tarfile
 
-SOURCE = '804e501154de8353da50c05872700809499a0f31'
-PREVIOUS = '3513d9a5bede55d789cf6a11d94e99b0f5dd2a14'
-PREVIOUS_SHA256 = '137fca4f4290615da8f50201836b06ea71e30df328b86be3c5ed6762e7e5eefb'
+SOURCE = 'db15a14f6c28cf3c1235ed5989cfc07aa4f84251'
+PREVIOUS = '804e501154de8353da50c05872700809499a0f31'
+PREVIOUS_SHA256 = '17605cad8fb79b216d9854a0859924828657caa364d34d6a10a8a605aecdcf35'
+# The one shared migration this revision adds: Ollama Cloud keys (provider ollama_cloud).
+MIGRATION = 'Config/DBManager/SharedMigrations/Version20261210100001.php'
 
 
 def build(repository, previous, output):
-    """Keep the prior SQL and inventory, replacing code only with canonical source bytes."""
+    """Keep the prior inventory, replacing code with canonical source bytes and appending the one new migration."""
     data = previous.read_bytes()
     if hashlib.sha256(data).hexdigest() != PREVIOUS_SHA256:
         raise ValueError('Previous bundle checksum does not match the reviewed release')
@@ -31,13 +33,24 @@ def build(repository, previous, output):
                 raise ValueError('Previous inventory checksum mismatch: ' + name)
             files[name] = old if name == 'schema.sql' else subprocess.check_output(
                 ['git', '-C', str(repository), 'show', SOURCE + ':' + name])
-        # SQL is intentionally unchanged; refuse a source revision that changes its migrations.
-        changed = subprocess.check_output(['git', '-C', str(repository), 'diff', '--name-only',
+        # Only the reviewed migration may be new; any other shared migration change needs separate review.
+        changed = subprocess.check_output(['git', '-C', str(repository), 'diff', '--name-status',
             PREVIOUS, SOURCE, '--', 'Config/DBManager/SharedMigrations'], text=True)
-        if changed.strip():
-            raise ValueError('Shared migrations changed; the installer SQL needs separate review')
-    name = 'Config/DBManager/Schema/shared-pg17.json'
-    files[name] = subprocess.check_output(['git', '-C', str(repository), 'show', SOURCE + ':' + name])
+        if changed.split() != ['A', MIGRATION]:
+            raise ValueError('Unexpected shared migration changes; the installer SQL needs separate review')
+    files[MIGRATION] = subprocess.check_output(['git', '-C', str(repository), 'show', SOURCE + ':' + MIGRATION])
+    # The installer replays schema.sql, which keeps only each constraint's final form: swap in the new migration's two
+    # provider checks for the previous final pair and refuse anything else.
+    added = [line.strip() + ';' for line in files[MIGRATION].decode().splitlines()
+             if line.strip().startswith('ALTER TABLE api_keys ADD CONSTRAINT api_keys_provider_')]
+    sql = files['schema.sql'].decode().split('\n')
+    finals = [i for i, line in enumerate(sql) if line.startswith('ALTER TABLE api_keys ADD CONSTRAINT api_keys_provider_')]
+    if len(added) != 2 or len(finals) != 2 or 'Version20261109100002.' not in sql[0]:
+        raise ValueError('Unexpected installer SQL shape')
+    for index, line in zip(finals, added):
+        sql[index] = line
+    sql[0] = sql[0].replace('Version20261109100002.', 'Version20261210100001.')
+    files['schema.sql'] = '\n'.join(sql).encode()
     metadata['commit'] = SOURCE
     metadata['files'] = {name: hashlib.sha256(body).hexdigest() for name, body in sorted(files.items())}
     files['source.json'] = (json.dumps(metadata, indent=2, sort_keys=True) + '\n').encode()
