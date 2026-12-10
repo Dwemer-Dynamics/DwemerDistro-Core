@@ -4,17 +4,47 @@ set -e
 
 WEB_ROOT="/var/www/html"
 HERIKA_LOG_DIR="${WEB_ROOT}/HerikaServer/log"
+CUSTOM_MOD_REGISTRY="/var/lib/dwemerdistro-custom-mods/registry"
 
 cd "$WEB_ROOT"
-chown -R dwemer:www-data .
+
+# Custom mods keep the owners and modes ddistro_custom_mod sets: custom-mods/ is root:root 0755
+# and each mod folder is dwemer:www-data with no group write or world access. Leave custom-mods/
+# and every registered direct <Name>Server folder out of the changes below.
+skip=( \( -path ./custom-mods )
+if [ -d "$CUSTOM_MOD_REGISTRY" ]; then
+    while IFS= read -r folder; do
+        [ -n "$folder" ] && skip+=( -o -path "./$folder" )
+    done < <(python3 - "$CUSTOM_MOD_REGISTRY" <<'EOF'
+import json, os, re, sys
+for name in sorted(os.listdir(sys.argv[1])):
+    try:
+        with open(os.path.join(sys.argv[1], name), encoding="utf-8") as handle:
+            folder = json.load(handle).get("server_folder") or ""
+    except (OSError, ValueError, AttributeError):
+        continue
+    if re.fullmatch(r"[A-Z][A-Za-z0-9]{0,40}Server", folder):
+        print(folder)
+EOF
+)
+fi
+skip+=( \) )
+
+find . "${skip[@]}" -prune -o -exec chown -h dwemer:www-data {} +
 
 # Keep shared write access without making every repository file executable.
 # Git tracks the owner's executable bit, so chmod -R 775 dirties every installed server.
 # The web root itself stays 2755: www-data must not add or replace server folders next to each
 # other, and ddistro_custom_mod refuses to place a direct server folder in a group-writable root.
 chmod 2755 .
-find . -mindepth 1 -type d -exec chmod 2775 {} +
-find . -type f -exec chmod ug+rw,o-rwx {} +
+find . -mindepth 1 "${skip[@]}" -prune -o -type d -exec chmod 2775 {} +
+find . "${skip[@]}" -prune -o -type f -exec chmod ug+rw,o-rwx {} +
+
+# Restore the custom mod parent if an older run of this script changed it.
+if [ -d custom-mods ] && [ ! -L custom-mods ]; then
+    chown root:root custom-mods
+    chmod 0755 custom-mods
+fi
 
 # Keep logs readable/writable across dwemer + www-data processes.
 if [ -d "$HERIKA_LOG_DIR" ]; then
