@@ -21,7 +21,7 @@ running() {
     local executable
     executable=$(readlink -f "/proc/$pid/exe" 2>/dev/null) || return 1
     # current/ is a real copy; versions/* covers servers started from the older symlinked layout.
-    case "$executable" in "$root"/current/ReignBetaServer|"$root"/current/ReignServer|"$root"/versions/*/ReignBetaServer|"$root"/versions/*/ReignServer) return 0 ;; *) return 1 ;; esac
+    case "$executable" in "$root"/current/ReignServer|"$root"/versions/*/ReignServer) return 0 ;; *) return 1 ;; esac
 }
 
 stop() {
@@ -50,7 +50,6 @@ start() {
     repair_permissions || return 1
     running && return 0
     local executable="$root/current/ReignServer"
-    [ -x "$executable" ] || executable="$root/current/ReignBetaServer"
     [ -x "$executable" ] || { echo 'Reign runtime needs installation or repair.' >&2; exit 1; }
     install -d -o dwemer -g dwemer -m 700 "$data" "$data/logs" /run/dwemerdistro-reign
     # Do not attach to or kill an unmanaged process already using Reign's port.
@@ -113,7 +112,7 @@ EOF
     status) if running; then echo running; else echo stopped; fi ;;
     rollback-list) python3 /usr/local/bin/ddistro_reign_versions.py list ;;
     prepare)
-        [ -f "$source_root/ReignServer.csproj" ] || [ -f "$source_root/ReignBetaServer/ReignBetaServer.csproj" ] || exit 1
+        [ -f "$source_root/ReignServer.csproj" ] || exit 1
         [ ! -L "$root" ] && [ ! -L "$data" ] || { echo 'Redirected runtime roots are not supported.' >&2; exit 1; }
         install -d -m 755 "$root" "$root/versions"
         install -d -o dwemer -g dwemer -m 700 "$data"
@@ -129,11 +128,6 @@ EOF
         requirements="$source_root/services/vector-worker/requirements-linux.txt"
         scripts="$source_root/scripts"
         release="$source_root/release"
-        if [ ! -f "$requirements" ]; then
-            requirements="$source_root/ReignBetaServer/VectorWorker/requirements-linux.txt"
-            scripts="$source_root/ReignRelease"
-            release="$source_root/ReignRelease"
-        fi
         python_root="$root/venvs/$(sha256sum "$requirements" | cut -d ' ' -f 1)"
         model_root="$root/model-versions/$(sha256sum "$release/embedding-model.lock.json" | cut -d ' ' -f 1)"
         # Dependencies are immutable per source lock, so a failed update cannot change the running worker.
@@ -169,7 +163,6 @@ EOF
             package=${2:?Supply an absolute validated Linux publish directory}
         fi
         executable=ReignServer
-        [ -f "$package/$executable" ] || executable=ReignBetaServer
         [ "${package:0:1}" = / ] && [ -f "$package/$executable" ] && [ -f "$package/reign-linux-artifact.json" ] || exit 64
         python3 - "$package" <<'PY'
 import hashlib,json,pathlib,sys
@@ -180,7 +173,7 @@ if manifest.get('schema')!='reign-linux-artifact-v1' or manifest.get('protocolVe
 files=manifest.get('files', {})
 # The vector worker writes __pycache__ into a runtime it has run from; it is never part of the artifact.
 actual={p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and '__pycache__' not in p.relative_to(root).parts and p.relative_to(root).as_posix()!='reign-linux-artifact.json'}
-if not files or set(files)!=actual or not ({'ReignServer', 'ReignBetaServer'} & set(files)):
+if not files or set(files)!=actual or 'ReignServer' not in files:
     raise ValueError('Artifact file inventory mismatch')
 if any(p.is_symlink() for p in root.rglob('*')):
     raise ValueError('Artifact symlinks are not supported')

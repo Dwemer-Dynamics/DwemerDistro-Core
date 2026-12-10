@@ -53,7 +53,7 @@ def record_current():
         with urllib.request.urlopen('http://127.0.0.1:5101/health', timeout=2) as response:
             health = json.loads(response.read(16384))
         pid = int(pathlib.Path('/run/dwemerdistro-reign/server.pid').read_text())
-        executables = {(ROOT / 'current' / name).resolve() for name in ('ReignServer', 'ReignBetaServer')}
+        executables = {(ROOT / 'current' / name).resolve() for name in ('ReignServer',)}
         if pathlib.Path(f'/proc/{pid}/exe').resolve() not in executables or health.get('processId') != pid:
             return
         schema = health.get('databaseSchemaVersion')
