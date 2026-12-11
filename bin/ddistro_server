@@ -278,6 +278,8 @@ try:
             raise ValueError(f"product {product.get('id')!r} has an invalid {key} value")
         return values
 
+    # Print nothing until every entry is valid, so a bad entry never leaves a partial product list.
+    lines = []
     for product in products:
         data_dirs = declared(product, "service_data_dirs", directory_name.fullmatch)
         acl_dirs = product.get("acl_dirs", [])
@@ -314,7 +316,9 @@ try:
                 or not re.fullmatch(r"[a-z][a-z0-9]*", fields[0]) or any(
                 not isinstance(field, str) or re.search(r"[\x00-\x1f]", field) for field in fields):
             raise ValueError("invalid product entry")
-        print("\x1f".join(fields))
+        lines.append("\x1f".join(fields))
+    for line in lines:
+        print(line)
 except (OSError, ValueError, KeyError, TypeError) as error:
     print(f"[FAIL] The product registry {path} is unusable: {error}", file=sys.stderr)
     sys.exit(1)
@@ -640,11 +644,12 @@ show_status() {
         return 0
     fi
 
+    # Fail before printing, so a broken registry never leaves truncated JSON on stdout.
+    load_product_registry
     if [ "$JSON_OUTPUT" -eq 1 ]; then
         printf '{"schema_version":1,"servers":['
     fi
 
-    load_product_registry
     for key in "${PRODUCT_IDS[@]}"; do
         select_product "$key"
         if [ "$JSON_OUTPUT" -eq 1 ]; then
