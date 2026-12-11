@@ -442,7 +442,7 @@ reachable through the tool. Codex reports the call to the client as its usual
 A Launcher session declares `ddistro_aran` (`ARAN_SPEC`) on `thread/start` and on an external
 engine's thread start. An in-game session does not, and a forged call is `permission_denied`
 before any request. The public Assistant API is unchanged: mods stay on `chat` and have no
-ARAN tool, approval or action.
+ARAN tool or order.
 
 The broker checks the ARAN registry entry for a ready installation and reads
 the pairing token from its private config. It supports the fixed
@@ -459,28 +459,26 @@ named server layout. The custom-mod layout uses the same endpoints.
 | `universe_supply` | `GET /AranServer/universe-supply.php` with a typed `ware`, destination `warehouse` sector, `quantity`, `maxUnitPrice`, `budget` and `generation` (read only) |
 | `dock_history` | `GET /AranServer/commands.php` |
 | `dock_preview` | `POST /AranServer/commands.php` `preview-dock-batch` (the server rolls it back) |
-| `queue_dock` | `POST /AranServer/commands.php` `queue-dock-batch` |
 | `routes` | `GET /AranServer/routes.php` |
 | `route_preview` | `GET /AranServer/trade-preview.php?routeId=` |
 | `trade_history` | `GET /AranServer/trade-runs.php` |
-| `queue_trade` | `POST /AranServer/trade-runs.php` `start` (1–8 cycles) |
+| `orders` | `GET /AranServer/order-intents.php` (recent automatic orders and their status) |
+| `order` | `POST /AranServer/order-intents.php` `create` with `kind` and `targets` |
 
 The bearer token is read from the installed config and sent only on that loopback request.
 It is not a tool argument, not put in a URL, and not returned. Redirects are refused and not
 followed. Answers over 256 KiB, or a tool reply that would have to be clipped, are
 `output_too_large` rather than a shortened fleet. There is no shell and no general network.
 
-`queue_dock` and `queue_trade` require an explicit user request and a `reason`. The broker
-stores one proposal and sends `ddistro/action/proposed` with `action: "aran"`, the fixed
-method, path and body, and waits for `ddistro/action/decide`. `approve` sends that stored
-body once. `cancel`, expiry, a new turn or the end of the session sends nothing. The reply
-keeps `executed: false` and `x3: "manual"`. `queued: true` means only that ARAN stored the
-request. Staging and flight in X3 stay manual.
-
-Use a Launcher build that supports the ARAN approval card. It shows the
-exact queue targets and sends the user's decision through the trusted relay.
-If a write's outcome is unknown, check ARAN history by request ID before
-trying again.
+`order` records one automatic ARAN order. There is no approval step, proposal or Launcher
+card. ARAN's companion claims the order, gathers fresh game readings and places it in X3 by
+itself; `orders` shows how it went. The broker checks the kind and the target names ARAN
+accepts (dock, sector_move, return_home, sector_survey, satellite_deploy, station_transfer,
+hq_production, hq_production_remove, station_price, ship_command, trade). ARAN checks the game
+facts. There is no spending cap. `ordered: true` with `state: "pending"` means ARAN recorded the
+order and returned the same kind and targets. ARAN's `autonomous_orders` and action bridge must
+be on and each kind's `*_dispatch` flag decides whether it can be placed. If a write's outcome is
+unknown, check `orders` before ordering again.
 
 ### ddistro_memory dynamic tool
 

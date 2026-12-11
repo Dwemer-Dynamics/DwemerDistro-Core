@@ -2803,7 +2803,7 @@ def memory_value(arguments, key, limit):
 
 
 # Trusted Launcher ARAN tool. One declaration, fixed loopback files, no shell and no model-supplied URL.
-# Queue writes wait on the existing ddistro/action/decide path. X3 staging stays manual.
+# An order write records an automatic ARAN order; ARAN's companion places it in X3 with no approval step.
 ARAN_TOOL = "ddistro_aran"
 ARAN_ID = "aran"
 ARAN_FOLDER = "AranServer"
@@ -2821,17 +2821,36 @@ ARAN_TIMEOUT = 15
 ARAN_RESPONSE_LIMIT = 256 * 1024
 ARAN_FILE_LIMIT = 64 * 1024
 ARAN_MAX_INT = 9007199254740991
-ARAN_MAX_CYCLES = 8
 ARAN_MAX_SHIPS = 32
-ARAN_READS = ("census", "snapshot", "universe", "universe_evidence", "universe_supply", "dock_history", "dock_preview", "routes", "route_preview", "trade_history")
-ARAN_WRITES = ("queue_dock", "queue_trade")
+ARAN_READS = ("census", "snapshot", "universe", "universe_evidence", "universe_supply", "dock_history", "dock_preview",
+              "routes", "route_preview", "trade_history", "orders")
+ARAN_WRITES = ("order",)
 ARAN_OPERATIONS = ARAN_READS + ARAN_WRITES
-ARAN_ERROR_CODES = ("unauthorized", "not_found", "conflict", "invalid_request", "method_not_allowed", "unavailable")
+ARAN_ERROR_CODES = ("unauthorized", "not_found", "conflict", "invalid_request", "method_not_allowed", "unavailable",
+                    "too_many_open_orders")
+# Explicit ARAN refusals: a write answered with one of these was not recorded.
+ARAN_REFUSALS = (400, 401, 403, 404, 405, 409, 429)
 ARAN_PORT_LINE = re.compile(r'^CUSTOM_MODS_PORT=("?)([0-9]{1,5})\1\Z')
 ARAN_TOKEN = re.compile(r"'token'\s*=>\s*'([0-9a-fA-F]{32,128})'")
 ARAN_TEXT_ID = re.compile(r"^[A-Za-z0-9-]{1,64}\Z")
 ARAN_SHIP_ID = re.compile(r"^[A-Za-z0-9-]{1,32}\Z")
 ARAN_SECTOR = re.compile(r"^(0|[1-9][0-9]{0,3}):(0|[1-9][0-9]{0,3})\Z")
+ARAN_INTENT_ID = re.compile(r"^intent-[a-f0-9]{24}\Z")
+# Required and optional targets per automatic order kind (ARAN_ORDER_INTENT_FIELDS in ARAN's lib/order-intents.php).
+ARAN_ORDER_KINDS = {
+    "dock": (("shipId", "stationId"), ()),
+    "sector_move": (("shipId", "from", "to"), ()),
+    "return_home": (("shipId",), ("stationId",)),
+    "sector_survey": (("shipId", "sectorId", "radiusKm"), ()),
+    "satellite_deploy": (("shipId", "sectorId", "ware"), ()),
+    "station_transfer": (("shipId", "stationId", "ware", "quantity"), ()),
+    "hq_production": (("stationId", "blueprintId"), ()),
+    "hq_production_remove": (("stationId", "blueprintId"), ()),
+    "station_price": (("stationId", "ware", "newPrice"), ()),
+    "ship_command": (("shipId", "command"), ("targetId", "toSectorId")),
+    "trade": (("shipId", "ware", "quantity", "buyStationId", "buySectorId", "buyMaxPrice",
+               "sellStationId", "sellSectorId", "sellMinPrice"), ()),
+}
 ARAN_ROUTES = {
     "census": ("GET", "/AranServer/empire.php"),
     "snapshot": ("GET", "/AranServer/snapshot.php"),
@@ -2840,54 +2859,54 @@ ARAN_ROUTES = {
     "universe_supply": ("GET", "/AranServer/universe-supply.php"),
     "dock_history": ("GET", "/AranServer/commands.php"),
     "dock_preview": ("POST", "/AranServer/commands.php"),
-    "queue_dock": ("POST", "/AranServer/commands.php"),
     "routes": ("GET", "/AranServer/routes.php"),
     "route_preview": ("GET", "/AranServer/trade-preview.php"),
     "trade_history": ("GET", "/AranServer/trade-runs.php"),
-    "queue_trade": ("POST", "/AranServer/trade-runs.php"),
+    "orders": ("GET", "/AranServer/order-intents.php"),
+    "order": ("POST", "/AranServer/order-intents.php"),
 }
 ARAN_FIELDS = {
     "census": ("operation",), "snapshot": ("operation",), "universe": ("operation", "generation"), "universe_evidence": ("operation", "generation"), "dock_history": ("operation",),
-    "routes": ("operation",), "trade_history": ("operation",),
+    "routes": ("operation",), "trade_history": ("operation",), "orders": ("operation",),
     "route_preview": ("operation", "routeId"),
     "universe_supply": ("operation", "generation", "ware", "warehouse", "quantity", "maxUnitPrice", "budget"),
     "dock_preview": ("operation", "generation", "sequence", "stationId", "sectorId", "ships"),
-    "queue_dock": ("operation", "generation", "sequence", "stationId", "sectorId", "ships", "reason"),
-    "queue_trade": ("operation", "requestId", "generation", "sequence", "routeId", "revision", "shipId",
-                    "requestedCycles", "reason"),
+    "order": ("operation", "kind", "targets"),
 }
 ARAN_SPEC = {
     "type": "function", "name": ARAN_TOOL,
-    "description": "Read the installed ARAN server on this machine, or ask the user to queue a dock batch or one saved "
-                   "trade run. Reads: census (owned ships and stations), snapshot (latest map only; ARAN has no snapshot "
+    "description": "Read the installed ARAN server on this machine, or give ARAN an automatic order. Reads: census (owned "
+                   "ships and stations), snapshot (latest map only; ARAN has no snapshot "
                    "history), universe (counts and bounded observations for the requested generation or latest load, including NPC presence, docking and sale history; partial sightings do not establish absence), universe_evidence (typed decision evidence samples, scope, and citations for the requested generation or latest load), universe_supply (read-only supplier and freighter evidence; observedDockedQuote is historical context; preserve the sale and docking citations and report any missing menu or idle qualification), dock_history and trade_history (current generation), routes (saved routes), route_preview "
-                   "(one saved route), dock_preview (a dock batch the server rolls back). Writes, only when the user "
-                   "explicitly asked in this turn: queue_dock and queue_trade. A write waits for ddistro/action/decide. "
-                   "The Launcher approval card queues only after approval. queued means the ARAN server "
-                   "stored the request. X3 staging and flight stay manual. This tool has no shell, no general network, "
-                   "and no token.",
+                   "(one saved route), dock_preview (a dock batch the server rolls back), orders (recent automatic "
+                   "orders and their status). Write: order records one automatic order of the given kind and targets. "
+                   "There is no approval step: ARAN's companion gathers fresh game readings and places it in X3 by "
+                   "itself. Targets per kind: dock shipId, stationId; sector_move shipId, from, to; return_home "
+                   "shipId, stationId?; sector_survey shipId, sectorId, radiusKm; satellite_deploy shipId, sectorId, "
+                   "ware; station_transfer shipId, stationId, ware, quantity; hq_production and hq_production_remove "
+                   "stationId, blueprintId; station_price stationId, ware, newPrice; ship_command shipId, command "
+                   "(attack, protect or homebase with targetId, jump with toSectorId, or stop); trade shipId, ware, "
+                   "quantity, buyStationId, buySectorId, buyMaxPrice, sellStationId, sellSectorId, sellMinPrice. "
+                   "pending means ARAN recorded the order; check orders for its outcome before placing it again. "
+                   "This tool has no shell, no general network, and no token.",
     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["operation"], "properties": {
         "operation": {"type": "string", "enum": list(ARAN_OPERATIONS)},
-        "routeId": {"type": "string", "maxLength": 64, "description": "route_preview and queue_trade"},
+        "routeId": {"type": "string", "maxLength": 64, "description": "route_preview"},
         "ware": {"type": "string", "maxLength": 13, "description": "universe_supply ware ID"},
         "warehouse": {"type": "string", "maxLength": 9, "description": "universe_supply destination sector"},
         "quantity": {"type": "integer", "minimum": 1, "description": "universe_supply quantity"},
         "maxUnitPrice": {"type": "integer", "minimum": 1, "description": "universe_supply maximum credits per unit"},
         "budget": {"type": "integer", "minimum": 0, "description": "universe_supply total credit budget"},
-        "requestId": {"type": "string", "maxLength": 64, "description": "queue_trade"},
-        "generation": {"type": "integer", "minimum": 1, "description": "dock_preview, queue_dock and queue_trade"},
-        "sequence": {"type": "integer", "minimum": 1, "description": "dock_preview, queue_dock and queue_trade"},
-        "revision": {"type": "integer", "minimum": 1, "description": "queue_trade"},
-        "stationId": {"type": "string", "maxLength": 64, "description": "dock_preview and queue_dock"},
-        "sectorId": {"type": "string", "maxLength": 9, "description": "dock_preview and queue_dock, like 0:1"},
-        "shipId": {"type": "string", "maxLength": 32, "description": "queue_trade"},
-        "requestedCycles": {"type": "integer", "minimum": 1, "maximum": ARAN_MAX_CYCLES, "description": "queue_trade"},
-        "ships": {"type": "array", "minItems": 1, "maxItems": ARAN_MAX_SHIPS, "description": "dock_preview and queue_dock",
+        "generation": {"type": "integer", "minimum": 1, "description": "universe reads, universe_supply and dock_preview"},
+        "sequence": {"type": "integer", "minimum": 1, "description": "dock_preview"},
+        "stationId": {"type": "string", "maxLength": 64, "description": "dock_preview"},
+        "sectorId": {"type": "string", "maxLength": 9, "description": "dock_preview, like 0:1"},
+        "ships": {"type": "array", "minItems": 1, "maxItems": ARAN_MAX_SHIPS, "description": "dock_preview",
                   "items": {"type": "object", "additionalProperties": False, "required": ["shipId", "requestId"],
                             "properties": {"shipId": {"type": "string", "maxLength": 32},
                                            "requestId": {"type": "string", "maxLength": 64}}}},
-        "reason": {"type": "string", "maxLength": ACTION_REASON_CHARS,
-                   "description": "queue_dock and queue_trade: one plain sentence shown on the approval card"}}},
+        "kind": {"type": "string", "enum": list(ARAN_ORDER_KINDS), "description": "order"},
+        "targets": {"type": "object", "description": "order: the targets the kind needs, each a string or an integer"}}},
 }
 
 
@@ -2963,6 +2982,25 @@ def aran_supply_path(arguments):
     return ARAN_ROUTES["universe_supply"][1] + "?" + urlencode(query)
 
 
+def aran_order_targets(kind, targets):
+    """The targets one automatic order kind takes. ARAN checks the game facts; this checks the shape."""
+    if kind not in ARAN_ORDER_KINDS:
+        raise PolicyError(-32602, "kind must be one of " + ", ".join(ARAN_ORDER_KINDS))
+    if not isinstance(targets, dict):
+        raise PolicyError(-32602, "targets must be an object")
+    required, optional = ARAN_ORDER_KINDS[kind]
+    reject_unknown(targets, required + optional)
+    missing = [field for field in required if field not in targets]
+    if missing:
+        raise PolicyError(-32602, "%s needs targets %s" % (kind, ", ".join(missing)))
+    for field, value in targets.items():
+        if isinstance(value, bool) or not (
+                isinstance(value, int) and -ARAN_MAX_INT <= value <= ARAN_MAX_INT
+                or isinstance(value, str) and 0 < len(value) <= 64 and value.isprintable()):
+            raise PolicyError(-32602, "target %s must be an integer or 1-64 printable characters" % field)
+    return {field: targets[field] for field in required + optional if field in targets}
+
+
 def aran_plan(arguments):
     """The exact fixed request for one tool call. The model cannot choose a host, path or HTTP operation."""
     if not isinstance(arguments, dict):
@@ -2985,24 +3023,18 @@ def aran_plan(arguments):
     if operation == "route_preview":
         route_id = aran_text_id(arguments, "routeId")
         path = "/AranServer/trade-preview.php?routeId=" + route_id
-    elif operation in ("dock_preview", "queue_dock"):
-        body = {"operation": "preview-dock-batch" if operation == "dock_preview" else "queue-dock-batch",
+    elif operation == "dock_preview":
+        body = {"operation": "preview-dock-batch",
                 "generation": aran_counter(arguments.get("generation"), name="generation"),
                 "sequence": aran_counter(arguments.get("sequence"), name="sequence"),
                 "stationId": aran_text_id(arguments, "stationId"),
                 "sectorId": aran_sector(arguments.get("sectorId")),
                 "ships": aran_ships(arguments.get("ships"))}
-    elif operation == "queue_trade":
-        body = {"operation": "start", "requestId": aran_text_id(arguments, "requestId"),
-                "generation": aran_counter(arguments.get("generation"), name="generation"),
-                "sequence": aran_counter(arguments.get("sequence"), name="sequence"),
-                "routeId": aran_text_id(arguments, "routeId"),
-                "revision": aran_counter(arguments.get("revision"), name="revision"),
-                "shipId": aran_ship_id(arguments.get("shipId")),
-                "requestedCycles": aran_counter(arguments.get("requestedCycles"), ARAN_MAX_CYCLES, "requestedCycles")}
+    elif operation == "order":
+        kind = arguments.get("kind")
+        body = {"operation": "create", "kind": kind, "targets": aran_order_targets(kind, arguments.get("targets"))}
     return {"operation": operation, "method": method, "path": path, "body": body,
-            "write": operation in ARAN_WRITES, "routeId": route_id,
-            "reason": memory_value(arguments, "reason", ACTION_REASON_CHARS) if operation in ARAN_WRITES else None}
+            "write": operation in ARAN_WRITES, "routeId": route_id}
 
 
 def aran_check_plan(plan):
@@ -3037,10 +3069,15 @@ def aran_check_plan(plan):
         return
     if not isinstance(body, dict) or any(key in body for key in ("token", "password", "authorization", "url", "host")):
         raise AranFailure("invalid_arguments", "ARAN operation is not available")
-    expected = "preview-dock-batch" if plan["operation"] == "dock_preview" else (
-        "queue-dock-batch" if plan["operation"] == "queue_dock" else "start")
+    expected = "preview-dock-batch" if plan["operation"] == "dock_preview" else "create"
     if body.get("operation") != expected:
         raise AranFailure("invalid_arguments", "ARAN operation is not available")
+    if plan["operation"] == "order":
+        try:
+            if set(body) != {"operation", "kind", "targets"} or aran_order_targets(body["kind"], body["targets"]) != body["targets"]:
+                raise AranFailure("invalid_arguments", "ARAN operation is not available")
+        except PolicyError:
+            raise AranFailure("invalid_arguments", "ARAN operation is not available") from None
 
 
 def aran_port(text):
@@ -3178,8 +3215,9 @@ def aran_read_limited(response, limit):
 
 
 def aran_error_code(status, body):
-    code = {400: "invalid_request", 401: "unauthorized", 404: "not_found", 405: "method_not_allowed",
-            409: "conflict", 503: "unavailable"}.get(status, "unavailable")
+    code = {400: "invalid_request", 401: "unauthorized", 403: "unauthorized", 404: "not_found",
+            405: "method_not_allowed", 409: "conflict", 429: "too_many_open_orders",
+            503: "unavailable"}.get(status, "unavailable")
     if isinstance(body, dict) and set(body) <= {"error"} and body.get("error") in ARAN_ERROR_CODES:
         return body["error"]
     return code
@@ -3224,14 +3262,14 @@ def aran_perform(install, plan, connect=None):
             raw = aran_read_limited(response, ARAN_RESPONSE_LIMIT)
         except AranFailure as exc:
             # A write that already answered, other than an explicit refusal, is not confirmed.
-            if unknown and status not in (400, 401, 404, 405, 409):
+            if unknown and status not in ARAN_REFUSALS:
                 exc.unknown = True
             raise
         except (OSError, http.client.HTTPException, TypeError, ValueError):
             raise AranFailure("unavailable", "ARAN did not answer", unknown=unknown)
     finally:
         conn.close()
-    confirmed_refusal = status in (400, 401, 404, 405, 409)
+    confirmed_refusal = status in ARAN_REFUSALS
     raw = raw.replace(token.encode("utf-8"), b"[redacted]")
     try:
         decoded = json.loads(raw.decode("utf-8"))
@@ -5392,15 +5430,15 @@ class Broker:
 
     # ddistro_aran
     def _aran_reply(self, request_id, operation, document, key):
-        """The model's view of one ARAN call. executed is always false: X3 is never flown from here."""
+        """The model's view of one ARAN call."""
         operation = operation if operation in ARAN_OPERATIONS else None
-        document = sanitize(dict(document, tool=ARAN_TOOL, operation=operation, executed=False, x3="manual",
+        document = sanitize(dict(document, tool=ARAN_TOOL, operation=operation,
                                  captured_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
         line = bounded_line({"result": document}, TOOL_TEXT_BUDGET)
         # A clipped fleet document would look complete. Refuse it instead of shortening it.
         if line is None or b'"ddistroTruncation"' in line:
-            document = {"tool": ARAN_TOOL, "operation": operation, "ok": False, "executed": False, "queued": False,
-                        "x3": "manual", "state": "failed", "error": {
+            document = {"tool": ARAN_TOOL, "operation": operation, "ok": False, "ordered": document.get("ordered") is True,
+                        "state": "failed", "error": {
                             "code": "output_too_large", "message": "ARAN's answer exceeded the assistant limit"}}
             text, success = json.dumps(document, separators=(",", ":")), False
         else:
@@ -5411,20 +5449,6 @@ class Broker:
                 if budget is not None:
                     budget[1] += len(text)
         self._send_tool_result(request_id, {"success": success, "contentItems": [{"type": "inputText", "text": text}]})
-
-    def _aran_card(self, plan):
-        body = plan["body"]
-        if plan["operation"] == "queue_dock":
-            label = "Queue ARAN dock orders"
-            impact = "Queues %d dock order(s) at %s in sector %s for snapshot %s/%s. Server queue only; X3 is not flown." % (
-                len(body["ships"]), body["stationId"], body["sectorId"], body["generation"], body["sequence"])
-        else:
-            label = "Queue ARAN trade run"
-            impact = ("Queues trade run %s for ship %s on route %s revision %s, %s cycle(s), snapshot %s/%s. "
-                      "Server queue only; X3 is not flown.") % (
-                body["requestId"], body["shipId"], body["routeId"], body["revision"], body["requestedCycles"],
-                body["generation"], body["sequence"])
-        return label[:80], impact[:300]
 
     def _aran_call(self, plan):
         try:
@@ -5441,85 +5465,38 @@ class Broker:
             if self.client_kind != "launcher":
                 raise PolicyError(-32602, "unknown tool")
             plan = aran_plan(arguments)
-            if plan["write"] and (not isinstance(params.get("turnId"), str) or not 0 < len(params["turnId"]) <= 128):
-                raise PolicyError(-32602, "turnId is required")
         except PolicyError as exc:
-            self._aran_reply(request_id, operation, {"ok": False, "queued": False, "state": "refused", "error": {
+            self._aran_reply(request_id, operation, {"ok": False, "ordered": False, "state": "refused", "error": {
                 "code": "invalid_arguments", "message": exc.message}}, key)
             return
-        if plan["write"]:
-            self._propose_aran(request_id, params, plan, key)
-            return
-        self._aran_reply(request_id, plan["operation"], self._aran_result(plan, approved=False), key)
+        self._aran_reply(request_id, plan["operation"], self._aran_result(plan), key)
 
-    def _propose_aran(self, request_id, params, plan, key):
-        """Present the exact typed queue request to the trusted Launcher."""
-        thread_id, turn_id = params.get("threadId"), params.get("turnId")
-        proposal = {"id": secrets.token_hex(16), "thread": thread_id, "turn": turn_id, "operation": plan["operation"],
-                    "action": "aran", "state": "proposed", "event": threading.Event(), "plan": plan,
-                    "expires": time.monotonic() + ACTION_APPROVAL_SECONDS}
-        busy, repeated = self._reserve_proposal(proposal)
-        if busy or repeated:
-            self._aran_reply(request_id, plan["operation"], {"ok": False, "queued": False,
-                            "state": "busy" if busy else "refused", "error": {
-                                "code": "busy" if busy else "invalid_arguments",
-                                "message": "another proposal is pending" if busy else "only one of these proposals per turn"}}, key)
-            return
-        with self.state_lock:
-            self.proposed_turns.add((thread_id, turn_id, plan["operation"]))
-        label, impact = self._aran_card(plan)
-        expires_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + ACTION_APPROVAL_SECONDS))
-        # proposalId is 32 hex; sanitize() would redact it and the client could not approve.
-        self._to_client(encode({"method": "ddistro/action/proposed", "params": {
-            "proposalId": proposal["id"], "threadId": thread_id, "turnId": turn_id, "action": "aran",
-            "label": label, "impact": impact, "reason": sanitize(plan["reason"]), "expiresAt": expires_at,
-            "change": {"method": plan["method"], "path": plan["path"], "body": plan["body"]}}}))
-        go, state = self._await_decision(proposal)
-        if not go:
-            self._aran_reply(request_id, plan["operation"], {"ok": False, "queued": False, "state": state, "error": {
-                "code": state, "message": "nothing was queued"}}, key)
-            return
-        try:
-            result = self._aran_result(plan, approved=True)
-        finally:
-            with self.state_lock:
-                proposal["state"] = "finished"
-        self._to_client(encode({"method": "ddistro/action/updated", "params": {
-            "proposalId": proposal["id"], "threadId": thread_id, "action": "aran", "state": result["state"]}}))
-        self._aran_reply(request_id, plan["operation"], result, key)
-
-    def _aran_result(self, plan, approved):
+    def _aran_result(self, plan):
+        """One ARAN call. An order is recorded at once; ARAN's companion places it in X3 by itself."""
         try:
             data = self._aran_call(plan)
         except AranFailure as exc:
-            return {"ok": False, "queued": False, "state": "unknown" if exc.unknown else "failed",
-                    "user_approved": approved, "error": {"code": exc.code, "message": exc.message}}
-        queued = plan["write"] and approved
-        if queued:
-            body = plan["body"]
-            fields = ("generation", "sequence", "stationId", "sectorId")
-            if plan["operation"] == "queue_dock":
-                expected = {(ship["requestId"], ship["shipId"]) for ship in body["ships"]}
-                rows = data.get("commands")
-                matched = isinstance(rows, list) and len(rows) == len(expected) and all(
-                    isinstance(row, dict) and all(row.get(field) == body[field] for field in fields)
-                    and isinstance(row.get("requestId"), str) and isinstance(row.get("shipId"), str)
-                    for row in rows
-                ) and {(row["requestId"], row["shipId"]) for row in rows} == expected
-            else:
-                fields = ("requestId", "generation", "sequence", "routeId", "revision", "shipId", "requestedCycles")
-                matched = all(data.get(field) == body[field] for field in fields)
-            if not matched:
-                return {"ok": False, "queued": False, "state": "unknown", "user_approved": approved,
-                        "error": {"code": "outcome_unknown",
-                                  "message": "ARAN did not return matching request IDs and targets. Check history before retrying."}}
-        document = {"ok": True, "queued": queued, "state": "queued" if queued else "read", "user_approved": approved,
-                    "data": data}
-        if queued:
-            document["note"] = "Queued on the ARAN server only. X3 was not flown and the order was not staged."
-        elif plan["operation"] == "dock_preview":
-            document["note"] = "Dock preview only. The server rolls this back; nothing was queued."
-        return document
+            message = exc.message
+            if plan["write"] and exc.code == "not_found" and not exc.unknown:
+                message = "ARAN's automatic orders are off on this install; nothing was ordered"
+            elif exc.unknown:
+                message += ". The order may have been recorded; check orders before placing it again"
+            return {"ok": False, "ordered": False, "state": "unknown" if exc.unknown else "failed",
+                    "error": {"code": exc.code, "message": message}}
+        if not plan["write"]:
+            document = {"ok": True, "ordered": False, "state": "read", "data": data}
+            if plan["operation"] == "dock_preview":
+                document["note"] = "Dock preview only. The server rolls this back; nothing was ordered."
+            return document
+        body = plan["body"]
+        if (not isinstance(data.get("intentId"), str) or not ARAN_INTENT_ID.match(data["intentId"])
+                or data.get("kind") != body["kind"] or data.get("targets") != body["targets"]):
+            return {"ok": False, "ordered": False, "state": "unknown", "error": {
+                "code": "outcome_unknown",
+                "message": "ARAN did not return a matching order. Check orders before placing it again."}}
+        return {"ok": True, "ordered": True, "state": data.get("status") if isinstance(data.get("status"), str) else "pending",
+                "data": data, "note": "ARAN recorded this automatic order. Its companion gathers fresh game readings "
+                                      "and places it in X3 by itself; check orders for the outcome."}
 
     # ddistro_action
     def _cancel_proposals(self, thread_id, state):

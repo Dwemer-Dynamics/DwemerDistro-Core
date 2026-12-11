@@ -98,18 +98,24 @@ class Installation(unittest.TestCase):
         self.assertEqual(preview["path"], "/AranServer/trade-preview.php?routeId=route-1")
         with self.assertRaises(agent.PolicyError):
             agent.aran_plan({"operation": "census", "url": "http://10.0.0.8/empire.php"})
-        with self.assertRaises(agent.PolicyError):
-            agent.aran_plan({"operation": "queue_trade", "requestId": "run-1", "generation": 1, "sequence": 1,
-                             "routeId": "route-1", "revision": 1, "shipId": "SHIP-1", "requestedCycles": 9,
-                             "reason": "queue it"})
+        order = agent.aran_plan({"operation": "order", "kind": "ship_command",
+                                 "targets": {"shipId": "SHIP-1", "command": "jump", "toSectorId": "18:18"}})
+        self.assertEqual((order["method"], order["path"], order["write"]), ("POST", "/AranServer/order-intents.php", True))
+        self.assertEqual(order["body"], {"operation": "create", "kind": "ship_command",
+                                         "targets": {"shipId": "SHIP-1", "command": "jump", "toSectorId": "18:18"}})
+        for bad in ({"kind": "dock", "targets": {"shipId": "SHIP-1"}},
+                    {"kind": "dock", "targets": {"shipId": "SHIP-1", "stationId": "ST-1", "url": "x"}},
+                    {"kind": "dock", "targets": {"shipId": True, "stationId": "ST-1"}},
+                    {"kind": "fly_anywhere", "targets": {"shipId": "SHIP-1"}}):
+            with self.assertRaises(agent.PolicyError):
+                agent.aran_plan(dict(bad, operation="order"))
 
 
 class Transport(unittest.TestCase):
     def plan(self, operation="census"):
-        if operation == "queue_dock":
-            return agent.aran_plan({"operation": "queue_dock", "generation": 3, "sequence": 4, "stationId": "station-1",
-                                    "sectorId": "1:2", "ships": [{"shipId": "SHIP-1", "requestId": "req-1"}],
-                                    "reason": "queue the dock"})
+        if operation == "order":
+            return agent.aran_plan({"operation": "order", "kind": "dock",
+                                    "targets": {"shipId": "SHIP-1", "stationId": "station-1"}})
         return agent.aran_plan({"operation": operation})
 
     def test_read_returns_the_body_without_the_token_or_a_redirect(self):
@@ -144,18 +150,17 @@ class Transport(unittest.TestCase):
     def test_conflict_and_transport_errors_keep_their_codes(self):
         record = []
         with self.assertRaises(agent.AranFailure) as error:
-            agent.aran_perform(install(), self.plan("queue_dock"), connect_to(409, '{"error":"conflict"}', record))
-        self.assertEqual((error.exception.code, error.exception.unknown), ("conflict", False))
+            agent.aran_perform(install(), self.plan("order"), connect_to(429, '{"error":"too_many_open_orders"}', record))
+        self.assertEqual((error.exception.code, error.exception.unknown), ("too_many_open_orders", False))
         self.assertEqual(json.loads(record[1]["body"]), {
-            "operation": "queue-dock-batch", "generation": 3, "sequence": 4, "stationId": "station-1",
-            "sectorId": "1:2", "ships": [{"shipId": "SHIP-1", "requestId": "req-1"}]})
+            "operation": "create", "kind": "dock", "targets": {"shipId": "SHIP-1", "stationId": "station-1"}})
         mutated = self.plan()
         mutated["path"] = "/AranServer/../secret"
         with self.assertRaises(agent.AranFailure) as error:
             agent.aran_perform(install(), mutated, connect=lambda *args: (_ for _ in ()).throw(AssertionError(args)))
         self.assertEqual(error.exception.code, "invalid_arguments")
         with self.assertRaises(agent.AranFailure) as error:
-            agent.aran_perform(install(), self.plan("queue_dock"), connect_to(200, b"x" * (agent.ARAN_RESPONSE_LIMIT + 1), record))
+            agent.aran_perform(install(), self.plan("order"), connect_to(200, b"x" * (agent.ARAN_RESPONSE_LIMIT + 1), record))
         self.assertEqual((error.exception.code, error.exception.unknown), ("response_too_large", True))
 
 
@@ -175,12 +180,11 @@ class BrokerTool(unittest.TestCase):
             raise agent.AranFailure("conflict", "ARAN refused the request")
         if plan["operation"] == "census":
             return {"generation": 3, "sequence": 4, "ships": [{"id": "SHIP-1"}]}
-        if plan["operation"] == "queue_dock":
+        if plan["operation"] == "order":
             body = plan["body"]
-            row = {key: body[key] for key in ("generation", "sequence", "sectorId", "stationId")}
-            return {"commands": [dict(row, **ship, status="queued") for ship in body["ships"]]}
-        if plan["operation"] == "queue_trade":
-            return dict(plan["body"], status="queued")
+            targets = dict(body["targets"], stationId="other") if body["targets"].get("shipId") == "SHIP-9" else body["targets"]
+            return {"intentId": "intent-" + "0a" * 12, "kind": body["kind"], "targets": targets, "source": "cli",
+                    "status": "pending", "attempts": 0}
         return {"generation": 3, "sequence": 4, "commands": []}
 
     def send(self, method, params=None):
@@ -219,7 +223,7 @@ class BrokerTool(unittest.TestCase):
         started, _turn = self.start()
         declared = [tool["name"] for tool in started["tools"]]
         self.assertEqual(declared[-1], "ddistro_aran")
-        self.assertIn("queue_dock", started["tools"][-1]["inputSchema"]["properties"]["operation"]["enum"])
+        self.assertIn("order", started["tools"][-1]["inputSchema"]["properties"]["operation"]["enum"])
         game = agent.Broker(types.SimpleNamespace(stdin=io.BytesIO()), None, io.BytesIO(), self.threads,
                             client_kind="game")
         self.assertEqual(game._declared_tools(), [])
@@ -237,8 +241,7 @@ class BrokerTool(unittest.TestCase):
         started, turn = self.start()
         census = self.document(self.call(started["threadId"], turn, {"operation": "census"}))
         self.assertEqual(census["data"]["ships"], [{"id": "SHIP-1"}])
-        self.assertFalse(census["queued"])
-        self.assertFalse(census["executed"])
+        self.assertFalse(census["ordered"])
         preview = {"operation": "dock_preview", "generation": 3, "sequence": 4, "stationId": "station-1",
                    "sectorId": "1:2", "ships": [{"shipId": "SHIP-1", "requestId": "req-1"}]}
         queued = self.document(self.call(started["threadId"], turn, preview, "preview"))
@@ -246,54 +249,20 @@ class BrokerTool(unittest.TestCase):
         self.assertEqual(self.calls[-1]["body"]["operation"], "preview-dock-batch")
         self.assertFalse(any(item.get("method") == "ddistro/action/proposed" for item in self.messages()))
 
-    def test_queue_runs_only_after_approval_and_cancel_sends_nothing(self):
+    def test_order_is_recorded_at_once_with_no_approval(self):
         started, turn = self.start()
-        thread = started["threadId"]
-        arguments = {"operation": "queue_dock", "generation": 3, "sequence": 4, "stationId": "station-1",
-                     "sectorId": "1:2", "ships": [{"shipId": "SHIP-1", "requestId": "req-1"}],
-                     "reason": "queue the dock"}
-        denied = self.call(thread, turn, arguments, "deny")
-        proposal = self.wait_for(lambda item: item.get("method") == "ddistro/action/proposed")["params"]
-        self.assertEqual(proposal["action"], "aran")
-        self.assertNotIn(TOKEN, json.dumps(proposal))
-        self.assertNotIn("authorization", json.dumps(proposal).lower())
-        self.reply(self.send("ddistro/action/decide", {"proposalId": proposal["proposalId"], "threadId": thread,
-                                                       "decision": "cancel"}))
-        cancelled = self.document(denied)
-        self.assertEqual(cancelled["state"], "cancelled")
-        self.assertFalse(cancelled["queued"])
-        self.assertFalse(self.calls)
-        self.assertFalse(any(item.get("method") == "ddistro/action/updated" for item in self.messages()))
-        self.reply(self.send("ddistro/external/turn/end", {"threadId": thread, "turnId": turn, "status": "completed"}))
-        turn = self.reply(self.send("ddistro/external/turn/start", {"threadId": thread}))["result"]["turn"]["id"]
-        approved = self.call(thread, turn, arguments, "allow")
-        proposal = self.wait_for(lambda item: item.get("method") == "ddistro/action/proposed"
-                                  and item["params"]["proposalId"] != proposal["proposalId"])["params"]
-        self.reply(self.send("ddistro/action/decide", {"proposalId": proposal["proposalId"], "threadId": thread,
-                                                       "decision": "approve"}))
-        queued = self.document(approved)
-        self.assertTrue(queued["queued"])
-        self.assertFalse(queued["executed"])
-        self.assertEqual(queued["x3"], "manual")
-        self.assertEqual(self.calls[-1]["body"]["operation"], "queue-dock-batch")
+        arguments = {"operation": "order", "kind": "dock", "targets": {"shipId": "SHIP-1", "stationId": "station-1"}}
+        result = self.document(self.call(started["threadId"], turn, arguments, "order"))
+        self.assertEqual((result["ok"], result["ordered"], result["state"]), (True, True, "pending"))
+        self.assertEqual(result["data"]["intentId"], "intent-" + "0a" * 12)
+        self.assertEqual([item["body"] for item in self.calls],
+                         [{"operation": "create", "kind": "dock", "targets": arguments["targets"]}])
         self.assertNotIn("token", self.calls[-1]["body"])
-
-    def test_trade_approval_queues_the_exact_payload_once(self):
-        started, turn = self.start()
-        thread = started["threadId"]
-        arguments = {"operation": "queue_trade", "generation": 3, "sequence": 4, "routeId": "route-1",
-                     "shipId": "SHIP-1", "requestId": "run-1", "revision": 2, "requestedCycles": 3,
-                     "reason": "queue the route"}
-        queued_id = self.call(thread, turn, arguments, "trade")
-        proposal = self.wait_for(lambda item: item.get("method") == "ddistro/action/proposed")["params"]
-        self.assertEqual(self.calls, [])
-        decision = {"proposalId": proposal["proposalId"], "threadId": thread, "decision": "approve"}
-        self.reply(self.send("ddistro/action/decide", decision))
-        result = self.document(queued_id)
-        self.assertEqual(result["state"], "queued")
-        self.assertFalse(result["executed"])
-        self.assertEqual([item["body"] for item in self.calls], [proposal["change"]["body"]])
-        self.assertIn("error", self.reply(self.send("ddistro/action/decide", decision)))
+        self.assertFalse(any(item.get("method") == "ddistro/action/proposed" for item in self.messages()))
+        mismatch = dict(arguments, targets={"shipId": "SHIP-9", "stationId": "station-1"})
+        unknown = self.document(self.call(started["threadId"], turn, mismatch, "mismatch"))
+        self.assertEqual((unknown["ordered"], unknown["state"], unknown["error"]["code"]),
+                         (False, "unknown", "outcome_unknown"))
 
     def test_custom_mod_install_uses_only_its_fixed_loopback_route(self):
         settings = agent.aran_install_from_texts(registry(folder=agent.ARAN_CUSTOM_ROOT, server=""), "", config())
@@ -306,8 +275,7 @@ class BrokerTool(unittest.TestCase):
         result = self.document(self.call(started["threadId"], turn, {"operation": "trade_history"}))
         self.assertEqual(result["error"]["code"], "conflict")
         self.assertNotIn(TOKEN, json.dumps(result))
-        self.assertFalse(result["queued"])
-        self.assertFalse(result["executed"])
+        self.assertFalse(result["ordered"])
 
 
 if __name__ == "__main__":

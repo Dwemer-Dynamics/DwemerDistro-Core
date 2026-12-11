@@ -119,11 +119,10 @@ cannot promote itself to maintenance; the user starts that work in the Launcher.
 No game adapter is included. Game-session expiry, action validation and execution
 receipts belong to that later integration; a chat response cannot prove game action.
 Public clients stay on `chat` only. They do not receive `ddistro_aran`, ARAN
-queue approval, or any other distro tool.
+orders, or any other distro tool.
 
 The trusted Launcher session can call `ddistro_aran` for the installed ARAN
-server on loopback. That tool reads the fleet and can ask the user to queue a
-dock batch or a saved trade run. Queuing stores a server request; it does not
-stage or fly anything in X3. The Launcher shows the exact queue request and
-sends the user decision through `ddistro/action/decide`. See
+server on loopback. That tool reads the fleet and can give ARAN an automatic
+order. There is no approval step: ARAN records the order and its companion
+places it in X3 by itself. See
 [Assistant runtime](ASSISTANT_RUNTIME.md#ddistro_aran-dynamic-tool).
