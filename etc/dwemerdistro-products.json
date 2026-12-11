@@ -17,7 +17,10 @@
       "vhost": "",
       "port": 8081,
       "service_script": "",
-      "apache_error_log": "error.log"
+      "apache_error_log": "error.log",
+      "legacy_shared_keys": {"label": "CHIM legacy", "label_column": "label",
+                             "tts_connector": {"cli_id": "chim", "name": "CHIM", "provider_col": "driver", "provider": "pockettts",
+                                               "url_col": "url", "settings_col": "metadata"}}
     },
     {
       "id": "lorkhan",
@@ -56,7 +59,10 @@
                "files": ["stobe.log", "stobeserver.log", "stobe_import.log", "output_from_llm.log", "context_sent_to_llm.log"]},
       "vhost": "stobe.conf",
       "port": 8083,
-      "service_script": ""
+      "service_script": "",
+      "legacy_shared_keys": {"label": "STOBE", "label_column": "name",
+                             "tts_connector": {"cli_id": "stobe", "name": "STOBE", "provider_col": "connector_type", "provider": "pocket_tts",
+                                               "url_col": "base_url", "settings_col": "config"}}
     },
     {
       "id": "dialectic",
@@ -76,7 +82,10 @@
       "service_script": "",
       "apache_error_log": "dialectic_error.log",
       "update_last": true,
-      "update_failure_separate": true
+      "update_failure_separate": true,
+      "legacy_shared_keys": {"label": "Dialectic", "label_column": "label",
+                             "tts_connector": {"cli_id": "dialectic", "name": "Dialectic", "provider_col": "driver", "provider": "pockettts",
+                                               "url_col": "url", "settings_col": "metadata"}}
     },
     {
       "id": "reign",

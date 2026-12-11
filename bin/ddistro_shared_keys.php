@@ -27,7 +27,6 @@ final class DistroSharedKeys {
      * rules as STT; resolve() and bindSavedConnector() never accept itt.
      */
     public const ITT_PROVIDERS = ['openrouter', 'openai', 'custom_openai'];
-    private const LEGACY = ['herika' => 'CHIM legacy', 'stobe' => 'STOBE', 'dialectic' => 'Dialectic'];
     private const SAVED_CONNECTORS = 'ex_saved_connectors';
     /** SYNTH publishes the shared keys its connectors use through this view of its own database (migration Version20261116100000). */
     private const SYNTH_REFERENCES = 'synth_key_references';
@@ -124,8 +123,9 @@ final class DistroSharedKeys {
                     }
                     continue;
                 }
+                $legacy = self::legacyProducts()[$product['id']];
                 foreach ($product['tables'] as $table) {
-                    $displayColumn = $product['id'] === 'stobe' && $table !== 'core_api_badge' ? 'name' : 'label';
+                    $displayColumn = $table === 'core_api_badge' ? 'label' : $legacy['label_column'];
                     $query = 'SELECT id, ' . $displayColumn . ' AS label, shared_key_id::text FROM public.' . $table
                         . ' WHERE shared_key_id IS NOT NULL';
                     $query .= $keyId === null ? '' : ' AND shared_key_id = $1::uuid';
@@ -133,7 +133,7 @@ final class DistroSharedKeys {
                     foreach (self::boundedRows($connection, $query, $keyId) as $row) {
                         $kind = ['core_api_badge' => 'key', 'core_llm_connector' => 'model', 'core_tts_connector' => 'voice'][$table];
                         $usage[] = ['key_id' => $row['shared_key_id'], 'connection_id' => (int)$row['id'],
-                            'label' => self::LEGACY[$product['id']] . ': ' . $row['label'] . ' (' . $kind . ')', 'status' => 'active',
+                            'label' => $legacy['label'] . ': ' . $row['label'] . ' (' . $kind . ')', 'status' => 'active',
                             'product' => $product['id'], 'table' => $table];
                     }
                 }
@@ -428,6 +428,50 @@ final class DistroSharedKeys {
         Autoloader::register();
     }
 
+    /**
+     * Official servers that keep keys in the legacy key tables, from Core's product registry (legacy_shared_keys):
+     * id => label and connector display column. An installed copy trusts only the root-owned registry; a checkout run
+     * reads the one beside it. Any doubt refuses.
+     */
+    private static function legacyProducts(): array {
+        static $legacy = null;
+        if ($legacy !== null) {
+            return $legacy;
+        }
+        $installed = __DIR__ === '/usr/local/lib/dwemerdistro';
+        $path = $installed ? '/usr/local/lib/dwemerdistro/products.json' : __DIR__ . '/../etc/dwemerdistro-products.json';
+        $info = @lstat($path);
+        if ($info === false || ($info['mode'] & 0170000) !== 0100000 || $info['size'] > 1048576
+            || ($installed && ($info['uid'] !== 0 || ($info['mode'] & 0022) !== 0))) {
+            throw new RuntimeException('Shared key usage is unavailable');
+        }
+        $registry = json_decode((string)file_get_contents($path), true, 32, JSON_THROW_ON_ERROR);
+        if (!is_array($registry) || !is_array($registry['products'] ?? null)) {
+            throw new RuntimeException('Shared key usage is unavailable');
+        }
+        $found = [];
+        foreach ($registry['products'] as $product) {
+            if (!is_array($product)) {
+                throw new RuntimeException('Shared key usage is unavailable');
+            }
+            if (!array_key_exists('legacy_shared_keys', $product)) {
+                continue;
+            }
+            $entry = $product['legacy_shared_keys'];
+            // The display column goes into SQL, so it must be a plain identifier.
+            if (!is_string($product['id'] ?? null) || preg_match('/^[a-z][a-z0-9]*$/D', $product['id']) !== 1
+                || in_array($product['id'], ['soulkiller', 'synth', 'chevo'], true) || isset($found[$product['id']])
+                || !is_array($entry) || !is_string($entry['label'] ?? null)
+                || preg_match('/^[^\x00-\x1f\x7f]{1,40}$/Du', $entry['label']) !== 1
+                || !is_string($entry['label_column'] ?? null)
+                || preg_match('/^[a-z_][a-z0-9_]{0,62}$/D', $entry['label_column']) !== 1) {
+                throw new RuntimeException('Shared key usage is unavailable');
+            }
+            $found[$product['id']] = ['label' => $entry['label'], 'label_column' => $entry['label_column']];
+        }
+        return $legacy = $found;
+    }
+
     /** The validated root-owned registry entries for the configured shared store; any doubt refuses. */
     private static function registeredProducts(?array $storeIdentity): array {
         $info = @lstat(self::REGISTRY);
@@ -443,7 +487,7 @@ final class DistroSharedKeys {
         }
         $products = [];
         foreach ($registry['products'] as $product) {
-            if (!is_array($product) || !in_array($product['id'] ?? null, [...array_keys(self::LEGACY), 'soulkiller', 'synth', 'chevo'], true)
+            if (!is_array($product) || !in_array($product['id'] ?? null, [...array_keys(self::legacyProducts()), 'soulkiller', 'synth', 'chevo'], true)
                 || !is_string($product['database'] ?? null)
                 || preg_match('/^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/D', $product['database']) !== 1
                 || isset($products[$product['id']])) {

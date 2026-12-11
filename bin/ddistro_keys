@@ -26,7 +26,6 @@ REGISTRY = Path('/etc/dwemer/shared-key-consumers.json')
 LEGACY_SQL = Path('/usr/local/lib/dwemerdistro/legacy_keys.sql')
 LOCK = Path('/run/lock/ddistro-shared-keys.lock')
 TABLES = ('core_api_badge', 'core_llm_connector', 'core_tts_connector')
-PRODUCTS = {'herika': 'CHIM legacy', 'stobe': 'STOBE', 'dialectic': 'Dialectic'}
 CUSTOM_MOD = '/usr/local/bin/ddistro_custom_mod'
 SOULKILLER = 'edgerunner-ai-framework'
 # SYNTH (Fallout 4) is a native consumer: its migration Version20261116100000 owns this view, preparation only checks and grants it.
@@ -169,10 +168,10 @@ def access_policy():
 
 
 def products():
-    """Reuse Core's root-owned component/database registry instead of guessing product roots."""
+    """Reuse Core's root-owned component/database registry instead of guessing product roots or legacy key servers."""
     policy = access_policy()
-    return [{'id': name, 'database': policy.DB_PRODUCTS[name], 'path': Path(policy.ACCESS_ROOTS[name]['path'])}
-            for name in PRODUCTS if name in policy.DB_PRODUCTS and name in policy.ACCESS_ROOTS
+    return [{'id': name, 'label': label, 'database': policy.DB_PRODUCTS[name], 'path': Path(policy.ACCESS_ROOTS[name]['path'])}
+            for name, label in policy.LEGACY_KEY_LABELS.items() if name in policy.DB_PRODUCTS and name in policy.ACCESS_ROOTS
             and Path(policy.ACCESS_ROOTS[name]['path']).is_dir()]
 
 
@@ -226,7 +225,7 @@ def prepare_legacy(soulkiller_only=False, chevo_database=None):
     for product in ([] if soulkiller_only or chevo_only else products()):
         manifest = product['path'] / 'lib/core/shared_keys.json'
         if not manifest.is_file():
-            warnings.append(PRODUCTS[product['id']] + ': update the shared-key adapter; existing keys remain unchanged')
+            warnings.append(product['label'] + ': update the shared-key adapter; existing keys remain unchanged')
             continue
         info = json.loads(manifest.read_text())
         if info.get('version') != 1 or info.get('tables') != list(TABLES):
@@ -421,7 +420,7 @@ def legacy_status():
                     result.append({'product': product['id'], 'table': table, **row, 'available': available,
                         'reason': '' if available else 'Server shared-key adapter is not enabled'})
             except (Refusal, ValueError, subprocess.TimeoutExpired):
-                result.append({'product': product['id'], 'table': table, 'id': 0, 'label': PRODUCTS[product['id']],
+                result.append({'product': product['id'], 'table': table, 'id': 0, 'label': product['label'],
                     'available': False, 'reason': 'Server key metadata unavailable', 'configured': False, 'key_id': None})
     return result
 
@@ -571,7 +570,7 @@ def native_request(verb, payload):
             if result['ok']:
                 rows.extend(dict(row, product=product['id'], table='core_api_badge', available=True, reason='') for row in result['data']['rows'])
             else:
-                rows.append({'id': 0, 'product': product['id'], 'table': 'core_api_badge', 'label': PRODUCTS[product['id']], 'configured': False, 'available': False, 'reason': 'Provider metadata unavailable'})
+                rows.append({'id': 0, 'product': product['id'], 'table': 'core_api_badge', 'label': product['label'], 'configured': False, 'available': False, 'reason': 'Provider metadata unavailable'})
         for row in rows:
             if row.get('key_id'):
                 try:
