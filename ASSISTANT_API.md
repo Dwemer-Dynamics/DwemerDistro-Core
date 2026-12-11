@@ -115,6 +115,48 @@ chat clients get 403 `permission_denied`.
   the outcome. One web apply runs at a time; another answers `busy`. An outcome
   Core could not report is `unverified` with a summary saying it is unknown.
 
+## Web assistant
+
+A web client also talks to the DwemerDistro assistant itself, with its own tools. Any web client can; nothing
+in Core names one. The Launcher's assistant is the brain: Core runs the engine the user picked in the Launcher,
+and the client supplies tools and a front end.
+
+Root sets the client's tool callback once. It is a loopback port and a path, never a URL from the client:
+
+```sh
+ddistro_api callback chim4 --port 18090 --path /chim/api/v1/assistant/tool
+ddistro_api callback chim4 --clear
+```
+
+| Method/path | Body/result |
+|---|---|
+| POST `/v1/client/tools` | `{tools: [{name, description, inputSchema}], instructions}` -> `{revision}` |
+| GET `/v1/capabilities` | adds `tools: {revision, callback}`, `engine` and `queue_wait` |
+
+- **Manifest.** At most 32 tools; each name is a lowercase word that does not start with `ddistro`, unique,
+  and each `inputSchema` is a JSON object schema of at most 16 KiB. Instructions hold at most 16 Ki characters.
+  The revision rises only when the manifest changes, so the client may post it on every start.
+- **Conversations.** A web client's conversations are web tasks under `game-tasks/`, never maintenance tasks.
+  The model gets `ddistro_read` plus the client's tools. Codex gets the instructions as developer
+  instructions at thread start and resume; OpenRouter gets them as the turn's instructions. Untrusted
+  `context` stays data. A new tool revision or engine starts a new thread, because Codex fixes a thread's
+  tools at `thread/start`.
+- **Tool calls.** The broker relays each call to the supervisor (`ddistro/client/tool/call`), which POSTs
+  `{conversation, request, call, tool, arguments}` to `http://127.0.0.1:PORT/PATH`. The client's token,
+  read from its root-readable token file, goes in the `X-DwemerDistro-Token` header. The client answers
+  `{success, text}` within 180 seconds; text over 64 KiB is clipped. At most 40 client tool calls run per
+  turn. No approval cards: the client owns what its tools do.
+- **Engine.** The Launcher saves the choice with `ddistro_api engine --engine codex|openrouter|claude
+  [--model M --key-id K]` (control socket `POST /v1/launcher/engine`). OpenRouter runs headless through
+  the selected global key. Claude runs only inside the Launcher, so a web request answers that the user
+  should open the Launcher; so does OpenRouter without a model and key.
+- **Queue.** A web request waits up to 600 seconds for the single model reservation (a chat request 120).
+  An API-run OpenRouter turn has no Launcher relay to poll it, so the 60-second silence watchdog leaves it
+  alone; cancel still interrupts it.
+- **History.** Each web request keeps its message beside the answer, within the request retention. The
+  Launcher lists the web conversations with `ddistro_api client-conversations [ID]` (control socket
+  `GET /v1/launcher/client-conversations[/ID]`).
+
 ## Public endpoints
 
 All requests require `Authorization: Bearer TOKEN`. POST bodies are JSON.
