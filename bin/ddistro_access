@@ -42,7 +42,8 @@ PHP_CONFIG = (("conf/conf.php", "php_assign"),)
 
 # Official products come from one registry. An installed copy reads only the root-owned file; a checkout run
 # (tests, development) reads the registry beside it. An unusable registry leaves no product rows, and the
-# product lookups below report its reason instead of an unknown id. Each row is (id, root, database, assistant_php).
+# product lookups below report its reason instead of an unknown id. Each row is (id, root, database, assistant_php,
+# legacy shared-key label or None).
 def load_products(reserved):
     here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
     path = os.path.join(here, "..", "etc", "dwemerdistro-products.json")
@@ -53,13 +54,15 @@ def load_products(reserved):
             info = os.fstat(handle.fileno())
             if here == "/usr/local/bin" and (info.st_uid != 0 or info.st_mode & 0o022):
                 raise ValueError("must be owned by root and writable only by root")
-            rows = tuple((product["id"], product["root"], product["database"], product["assistant_php"])
+            rows = tuple((product["id"], product["root"], product["database"], product["assistant_php"],
+                          product["legacy_shared_keys"]["label"] if "legacy_shared_keys" in product else None)
                          for product in json.load(handle)["products"])
         if len({row[0] for row in rows}) != len(rows):
             raise ValueError("a product id is listed twice")
-        for key, root, database, php in rows:
+        for key, root, database, php, legacy in rows:
             if not isinstance(key, str) or key in reserved or not isinstance(root, str) or not root.startswith("/") \
-                    or not isinstance(database, str) or not database or type(php) is not bool:
+                    or not isinstance(database, str) or not database or type(php) is not bool \
+                    or not (legacy is None or isinstance(legacy, str) and re.fullmatch(r"[^\x00-\x1f\x7f]{1,40}", legacy)):
                 raise ValueError(f"invalid product entry {key!r}")
         return rows, None
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -92,7 +95,7 @@ COMPONENT_ROOTS = {
 REGISTRY_PRODUCTS, REGISTRY_ERROR = load_products(COMPONENT_ROOTS)
 ACCESS_ROOTS = {key: dict({"kind": "product", "path": root},
                           **({"deny_rel": PHP_PRODUCT_DENY, "php_config": PHP_CONFIG} if php else {}))
-                for key, root, _, php in REGISTRY_PRODUCTS}
+                for key, root, _, php, _ in REGISTRY_PRODUCTS}
 ACCESS_ROOTS.update(COMPONENT_ROOTS)
 # Python components point at their service source/startup folder, not their virtualenv; venvs, build output
 # and caches inside are excluded by DENY_DIRS and deny_top. Presence is only "the folder exists".
@@ -100,7 +103,7 @@ ACCESS_ROOTS.update(COMPONENT_ROOTS)
 # Roots whose text files ddistro_changes may propose edits to (still subject to deny_reason and its own type
 # rules): every registry product and the components listed here; never extended from the model, environment,
 # or catalog. cuda and lmstudio have no root.
-CHANGE_ROOTS = frozenset(tuple(key for key, _, _, _ in REGISTRY_PRODUCTS) + (
+CHANGE_ROOTS = frozenset(tuple(key for key, _, _, _, _ in REGISTRY_PRODUCTS) + (
     "minime", "chimmcp", "audiocpp", "pockettts", "higgs", "chatterbox", "omnivoice", "xtts", "pipertts", "parakeet",
     "localwhisper", "text2vec", "llamacpp", "melotts", "mimic3", "dashboard"))
 for _root_id, _spec in ACCESS_ROOTS.items():
@@ -876,7 +879,9 @@ def config_get(root_id, key=None):
 
 # --- Database: dedicated reader role and a structured query builder ---------------
 
-DB_PRODUCTS = {key: database for key, _, database, _ in REGISTRY_PRODUCTS}
+DB_PRODUCTS = {key: database for key, _, database, _, _ in REGISTRY_PRODUCTS}
+# Servers whose legacy key tables ddistro_keys manages, in registry order, with the label it shows for each.
+LEGACY_KEY_LABELS = {key: label for key, _, _, _, label in REGISTRY_PRODUCTS if label is not None}
 DB_ROLE = "ddreader"
 DB_ROLE_COMMENT = "DwemerDistro assistant read-only reader"
 DB_RUNUSER = "/usr/sbin/runuser"

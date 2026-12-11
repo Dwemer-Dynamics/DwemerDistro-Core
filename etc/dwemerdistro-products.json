@@ -19,7 +19,10 @@
       "background_port": 12345,
       "service_script": "",
       "apache_error_log": "error.log",
-      "permission_check_dirs": ["log", "logs", "cache", "tmp", "uploads", "data", "data/voices", "soundcache", "conf"]
+      "permission_check_dirs": ["log", "logs", "cache", "tmp", "uploads", "data", "data/voices", "soundcache", "conf"],
+      "legacy_shared_keys": {"label": "CHIM legacy", "label_column": "label",
+                             "tts_connector": {"cli_id": "chim", "name": "CHIM", "provider_col": "driver", "provider": "pockettts",
+                                               "url_col": "url", "settings_col": "metadata"}}
     },
     {
       "id": "lorkhan",
@@ -60,7 +63,10 @@
       "port": 8083,
       "doctor_core_table": "general_settings",
       "service_script": "",
-      "permission_check_dirs": ["log", "logs", "cache", "tmp", "uploads", "data", "soundcache", "conf"]
+      "permission_check_dirs": ["log", "logs", "cache", "tmp", "uploads", "data", "soundcache", "conf"],
+      "legacy_shared_keys": {"label": "STOBE", "label_column": "name",
+                             "tts_connector": {"cli_id": "stobe", "name": "STOBE", "provider_col": "connector_type", "provider": "pocket_tts",
+                                               "url_col": "base_url", "settings_col": "config"}}
     },
     {
       "id": "dialectic",
@@ -85,7 +91,10 @@
       "update_last": true,
       "update_failure_separate": true,
       "permission_check_dirs": ["log", "logs", "cache", "tmp", "uploads", "data", "data/voices", "soundcache", "conf"],
-      "runtime_writable_dirs": ["log", "soundcache", "uploads", "data/tmp", "data/voices"]
+      "runtime_writable_dirs": ["log", "soundcache", "uploads", "data/tmp", "data/voices"],
+      "legacy_shared_keys": {"label": "Dialectic", "label_column": "label",
+                             "tts_connector": {"cli_id": "dialectic", "name": "Dialectic", "provider_col": "driver", "provider": "pockettts",
+                                               "url_col": "url", "settings_col": "metadata"}}
     },
     {
       "id": "reign",

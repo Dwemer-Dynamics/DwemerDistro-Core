@@ -36,16 +36,46 @@ LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
 MANAGED_LABELS = ("ddistro pockettts", "pocket tts default", "pocket tts audio.cpp")
 # Connector settings keys that some server versions use for the same service URL.
 URL_ALIAS_KEYS = ("endpoint", "url", "URL", "base_url")
-PRODUCTS = (("chim", "CHIM", "dwemer"), ("stobe", "STOBE", "stobe"), ("dialectic", "Dialectic", "dialectic"))
-SCHEMAS = {
-    # HerikaServer and DialecticServer.
-    "herika": {"provider_col": "driver", "provider": "pockettts", "label_col": "label",
-               "url_col": "url", "settings_col": "metadata"},
-    # StobeServer.
-    "stobe": {"provider_col": "connector_type", "provider": "pocket_tts", "label_col": "name",
-              "url_col": "base_url", "settings_col": "config"},
-}
 BACKEND_NAMES = {"audiocpp": "Pocket-TTS audio.cpp", "python": "Pocket-TTS"}
+
+
+# Official products come from one registry. An installed copy reads only the root-owned file; a checkout run
+# (tests, development) reads the registry beside it. Each server's legacy_shared_keys.tts_connector gives its
+# command-line id (its product id or an alias), display name and core_tts_connector columns, which go into SQL.
+# Returns (id, name, default database) rows in registry order and each product's connector schema.
+def load_products():
+    here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(here, "..", "etc", "dwemerdistro-products.json")
+    if here == "/usr/local/bin":
+        path = "/usr/local/lib/dwemerdistro/products.json"
+    try:
+        with open(path, encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if here == "/usr/local/bin" and (info.st_uid != 0 or info.st_mode & 0o022):
+                raise ValueError("must be owned by root and writable only by root")
+            entries = json.load(handle)["products"]
+        products, schemas = [], {}
+        for product in entries:
+            if "legacy_shared_keys" not in product:
+                continue
+            legacy = product["legacy_shared_keys"]
+            tts = legacy["tts_connector"]
+            schema = {"provider_col": tts["provider_col"], "provider": tts["provider"], "label_col": legacy["label_column"],
+                      "url_col": tts["url_col"], "settings_col": tts["settings_col"]}
+            if not all(isinstance(value, str) and re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", value) for value in schema.values()) \
+                    or not isinstance(tts["cli_id"], str) or not re.fullmatch(r"[a-z][a-z0-9]*", tts["cli_id"]) \
+                    or tts["cli_id"] not in [product["id"], *product["aliases"]] or tts["cli_id"] in (p[0] for p in products) \
+                    or not isinstance(tts["name"], str) or not re.fullmatch(r"[^\x00-\x1f\x7f]{1,40}", tts["name"]) \
+                    or not isinstance(product["database"], str) or not re.fullmatch(r"[A-Za-z0-9_]{1,63}", product["database"]):
+                raise ValueError(f"invalid legacy_shared_keys entry for {product['id']!r}")
+            products.append((tts["cli_id"], tts["name"], product["database"]))
+            schemas[product["id"]] = schema
+        return tuple(products), schemas
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise SystemExit(f"[FAIL] The product registry {path} is unusable: {error}")
+
+
+PRODUCTS, SCHEMAS = load_products()
 
 
 def parse_args(argv):
@@ -59,7 +89,7 @@ def parse_args(argv):
     parser.add_argument("--root", default="/home/dwemer", help="directory containing audio.cpp and pocket-tts")
     parser.add_argument("--services-conf", default="/etc/dwemerdistro_services.conf")
     parser.add_argument("--database", action="append", default=[], metavar="PRODUCT=DBNAME",
-                        help="override a product database (chim, stobe, dialectic); repeatable")
+                        help=f"override a product database ({', '.join(key for key, _, _ in PRODUCTS)}); repeatable")
     parser.add_argument("--backup-root", default=os.environ.get("DWEMER_TTS_PORT_BACKUP_ROOT"),
                         help="default: ROOT/.local/state/dwemerdistro/connector-backups, owned by the ROOT owner")
     parser.add_argument("--timeout", type=float, default=3.0, help="per-request service probe timeout")
@@ -74,7 +104,7 @@ def parse_args(argv):
     for item in args.database:
         key, _, name = item.partition("=")
         if key not in databases or not re.fullmatch(r"[A-Za-z0-9_]{1,63}", name):
-            parser.error("--database must be chim|stobe|dialectic=NAME")
+            parser.error(f"--database must be {'|'.join(databases)}=NAME")
         databases[key] = name
     args.databases = databases
     if not args.backup_root:
