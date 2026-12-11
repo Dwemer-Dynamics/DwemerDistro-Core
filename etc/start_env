@@ -520,15 +520,30 @@ Windows Host IP: $host_ip
 WSL2 Internal IP: $wsl_ip 
 EOF
 
-if [ -d "/var/www/html/HerikaServer" ]; then
-    echo "HerikaServer: http://$ipaddress:8081/HerikaServer"
-fi
-if [ -d "/var/www/html/StobeServer" ]; then
-    echo "StobeServer: http://$ipaddress:8083/StobeServer"
-fi
-if [ -d "/var/www/html/DialecticServer" ]; then
-    echo "DialecticServer: http://$ipaddress:8088/DialecticServer"
-fi
+# Plugin server URLs: root and port from the registry ddistro_server reads (root-owned when installed).
+products_registry="/usr/local/lib/dwemerdistro/products.json"
+[ "$SERVER_MANAGER" = /usr/local/bin/ddistro_server ] || products_registry="/home/dwemer/dwemerdistro/etc/dwemerdistro-products.json"
+while read -r product_root product_port; do
+    if [ -d "$product_root" ]; then
+        echo "${product_root##*/}: http://$ipaddress:$product_port/${product_root##*/}"
+    fi
+done < <(python3 -I - "$products_registry" <<'PY'
+import json, os, re, sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if sys.argv[1].startswith("/usr/local/lib/") and (info.st_uid != 0 or info.st_mode & 0o022):
+            raise ValueError("must be owned by root and writable only by root")
+        products = {product["id"]: product for product in json.load(handle)["products"]}
+    lines = [f"{products[key]['root']} {int(products[key]['port'])}" for key in ("herika", "stobe", "dialectic")
+             if key in products]
+    if all(re.fullmatch(r"/[A-Za-z0-9._/-]+ [0-9]+", line) for line in lines):
+        print("\n".join(lines))
+except (OSError, ValueError, KeyError, TypeError):
+    pass
+PY
+)
 
 echo
 echo "Running Components:"

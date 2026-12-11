@@ -180,19 +180,23 @@ complete_herika_migration() {
 }
 
 usage() {
-    cat <<'EOF'
+    local products
+    # A subshell, so an unreadable registry still prints usage (with a generic product placeholder).
+    products="$(load_product_registry 2>/dev/null && IFS='|' && printf '%s' "${PRODUCT_IDS[*]}")"
+    products="${products:-product}"
+    cat <<EOF
 Usage: ddistro_server <command> [product] [options]
 
 Manage optional DwemerDistro application servers.
 
 Commands:
-  status [all|herika|lorkhan|stobe|dialectic|reign] [--json]
-  migrate-remotes [all|herika|lorkhan|stobe|dialectic|reign]
-  install <herika|lorkhan|stobe|dialectic|reign> [--branch main|dev|lorkhan|reign|unstable]
-  update <herika|lorkhan|stobe|dialectic|reign> [--branch main|dev|lorkhan|reign|unstable] [--force]
-  repair <herika|lorkhan|stobe|dialectic|reign> [--branch main|dev|lorkhan|reign|unstable]
-  uninstall <herika|lorkhan|stobe|dialectic|reign> --confirm PURGE-<PRODUCT>
-  startup [herika|lorkhan|stobe|dialectic|reign]
+  status [all|$products] [--json]
+  migrate-remotes [all|$products]
+  install <$products> [--branch main|dev|lorkhan|reign|unstable]
+  update <$products> [--branch main|dev|lorkhan|reign|unstable] [--force]
+  repair <$products> [--branch main|dev|lorkhan|reign|unstable]
+  uninstall <$products> --confirm PURGE-<PRODUCT>
+  startup [$products]
   start-services [product] | stop-services [product]
   rollback-list <product>
   rollback <product> <version>
@@ -941,69 +945,36 @@ EOF
         return 0
     fi
 
-    case "$PRODUCT" in
-        stobe)
-            vhost_path="/etc/apache2/sites-available/stobe.conf"
-            if ! grep -Eq '^[[:space:]]*Listen[[:space:]]+([^:[:space:]]+:)?8083([[:space:]]|$)' "$ports_conf"; then
-                printf 'Listen 0.0.0.0:8083\n' >> "$ports_conf"
-            fi
-            cat > "$vhost_path" <<'EOF'
-<VirtualHost *:8083>
-	DocumentRoot /var/www/html
-	Alias /StobeServer /var/www/html/StobeServer
-	<Directory /var/www/html>
+    # Any other declared vhost (registry) serves the PHP web root on the product's port, with its root aliased.
+    [ -n "$PRODUCT_VHOST" ] || return 0
+    vhost_path="/etc/apache2/sites-available/$PRODUCT_VHOST"
+    if ! grep -Eq "^[[:space:]]*Listen[[:space:]]+([^:[:space:]]+:)?$PRODUCT_PORT([[:space:]]|\$)" "$ports_conf"; then
+        printf 'Listen 0.0.0.0:%s\n' "$PRODUCT_PORT" >> "$ports_conf"
+    fi
+    cat > "$vhost_path" <<EOF
+<VirtualHost *:$PRODUCT_PORT>
+	DocumentRoot $WEB_ROOT
+	Alias /${PRODUCT_ROOT##*/} $PRODUCT_ROOT
+	<Directory $WEB_ROOT>
 		Options -Indexes +FollowSymLinks
 		AllowOverride All
 		Require all granted
 	</Directory>
-	<Directory /var/www/html/StobeServer>
+	<Directory $PRODUCT_ROOT>
 		Options -Indexes +FollowSymLinks
 		AllowOverride All
 		Require all granted
 	</Directory>
-	<Directory /var/www/html/StobeServer/soundcache>
+	<Directory $PRODUCT_ROOT/soundcache>
 		Options +Indexes +FollowSymLinks
 		AllowOverride None
 		Require all granted
 	</Directory>
-	ErrorLog ${APACHE_LOG_DIR}/stobe_error.log
-	CustomLog ${APACHE_LOG_DIR}/stobe_access.log combined
+	ErrorLog \${APACHE_LOG_DIR}/${PRODUCT}_error.log
+	CustomLog \${APACHE_LOG_DIR}/${PRODUCT}_access.log combined
 	LimitRequestLine 65535
 </VirtualHost>
 EOF
-            ;;
-        dialectic)
-            vhost_path="/etc/apache2/sites-available/dialectic.conf"
-            if ! grep -Eq '^[[:space:]]*Listen[[:space:]]+([^:[:space:]]+:)?8088([[:space:]]|$)' "$ports_conf"; then
-                printf 'Listen 0.0.0.0:8088\n' >> "$ports_conf"
-            fi
-            cat > "$vhost_path" <<'EOF'
-<VirtualHost *:8088>
-	DocumentRoot /var/www/html
-	Alias /DialecticServer /var/www/html/DialecticServer
-	<Directory /var/www/html>
-		Options -Indexes +FollowSymLinks
-		AllowOverride All
-		Require all granted
-	</Directory>
-	<Directory /var/www/html/DialecticServer>
-		Options -Indexes +FollowSymLinks
-		AllowOverride All
-		Require all granted
-	</Directory>
-	<Directory /var/www/html/DialecticServer/soundcache>
-		Options +Indexes +FollowSymLinks
-		AllowOverride None
-		Require all granted
-	</Directory>
-	ErrorLog ${APACHE_LOG_DIR}/dialectic_error.log
-	CustomLog ${APACHE_LOG_DIR}/dialectic_access.log combined
-	LimitRequestLine 65535
-</VirtualHost>
-EOF
-            ;;
-        *) return 0 ;;
-    esac
 
     a2ensite "$PRODUCT_VHOST" >/dev/null 2>&1 || true
 }
