@@ -69,7 +69,10 @@
       "branches": ["main", "dev", "unstable", "reign"],
       "vhost": "reign.conf",
       "port": 8089,
-      "service_script": "scripts/distro-service.sh"
+      "service_script": "scripts/distro-service.sh",
+      "runtime_executable": "runtime/current/ReignServer",
+      "runtime_version_file": "runtime/current/reign-linux-artifact.json",
+      "uninstall_keeps_data": true
     }
   ]
 }
