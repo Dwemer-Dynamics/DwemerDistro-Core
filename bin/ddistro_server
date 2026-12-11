@@ -56,6 +56,37 @@ FORCE_UPDATE=0
 UPDATE_BLOCKED_TRACKED_EXIT=79
 UPDATE_BLOCKED_UNTRACKED_EXIT=80
 UPDATE_BLOCKED_FILE_LIMIT=20
+# Root runs git in product checkouts that dwemer and www-data can change. Command-line options outrank the
+# checkout's own config, so no fsmonitor command, hook or pager from it runs as root, and replace refs are ignored.
+PRODUCT_GIT_HARDENING=(--no-pager --no-replace-objects -c core.fsmonitor=false -c core.hooksPath=/dev/null)
+
+product_git() {
+    git "${PRODUCT_GIT_HARDENING[@]}" -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" "$@"
+}
+
+# Before root git talks to a remote or changes files in a checkout, its own .git/config may hold only plain
+# repository settings: anything else (core.sshCommand, url.*.insteadOf, credential.*, filter.*, include.*, ...)
+# could run a command as root. origin must be the product's registry URL, or Herika's legacy URL it migrates from.
+# Root-owned system and global config stay trusted. update_gws keeps the same allowlist.
+check_product_git_config() {
+    local keys key bad="" origins=0 url
+    keys="$(product_git config --local --list --name-only)" || fail "Could not read the git config of $PRODUCT."
+    while IFS= read -r key; do
+        case "$key" in
+            core.repositoryformatversion|core.filemode|core.bare|core.logallrefupdates|core.symlinks|core.ignorecase|core.sharedrepository) ;;
+            remote.*.url|remote.*.pushurl|remote.*.fetch|branch.*.remote|branch.*.merge|branch.*.rebase) ;;
+            *) bad="$bad $key" ;;
+        esac
+        [ "$key" != remote.origin.url ] || origins=$((origins + 1))
+    done <<< "$keys"
+    [ -z "$bad" ] || fail "$PRODUCT_ROOT/.git/config has settings root will not run git with:$bad. Remove each with git -C $PRODUCT_ROOT config --local --unset-all <name>, then try again."
+    url="$(product_git config --local --get remote.origin.url)"
+    case "$origins:$url" in
+        "1:$PRODUCT_REPOSITORY"|"1:${PRODUCT_REPOSITORY%.git}") return 0 ;;
+        1:https://github.com/abeiro/HerikaServer.git|1:https://github.com/abeiro/HerikaServer) [ "$PRODUCT" != herika ] || return 0 ;;
+    esac
+    fail "$PRODUCT's git origin is not $PRODUCT_REPOSITORY; root will not fetch from it. Set it with git -C $PRODUCT_ROOT remote set-url origin $PRODUCT_REPOSITORY, then try again."
+}
 
 # Record provenance before changing origin, so an interrupted migration can be retried.
 mark_herika_migration_pending() {
@@ -65,7 +96,7 @@ mark_herika_migration_pending() {
         (umask 077; mkdir -p "$migration") || fail "Could not create migration state."
     fi
     if [ ! -f "$migration/pending" ] && [ ! -f "$migration/complete" ]; then
-        git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" rev-parse HEAD > "$migration/pending.tmp" \
+        product_git rev-parse HEAD > "$migration/pending.tmp" \
             && mv "$migration/pending.tmp" "$migration/pending" || fail "Could not record migration provenance."
     fi
 }
@@ -76,35 +107,35 @@ detect_partial_herika_migration() {
     local migration="$STATE_ROOT/herika-org-migration"
     local ref
     [ "$PRODUCT" = herika ] || return 0
-    case "$(git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" remote get-url origin)" in
+    case "$(product_git remote get-url origin)" in
         https://github.com/Dwemer-Dynamics/HerikaServer.git|https://github.com/Dwemer-Dynamics/HerikaServer|git@github.com:Dwemer-Dynamics/HerikaServer.git) ;;
         *) return 0 ;;
     esac
     [ ! -e "$migration/pending" ] && [ ! -e "$migration/complete" ] || return 0
-    if git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" merge-base HEAD "origin/$branch" >/dev/null 2>&1; then
+    if product_git merge-base HEAD "origin/$branch" >/dev/null 2>&1; then
         return 0
     fi
     # Channels may have independently imported histories. Refresh all canonical refs before
     # deciding this is a legacy checkout; old remote-tracking refs are not trustworthy here.
-    git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" fetch --no-tags --atomic origin \
+    product_git fetch --no-tags --atomic origin \
         '+refs/heads/aiagent:refs/remotes/origin/aiagent' \
         '+refs/heads/dev:refs/remotes/origin/dev' \
         '+refs/heads/unstable:refs/remotes/origin/unstable' \
         || fail "Could not verify canonical HerikaServer history; no files were replaced."
     for ref in aiagent dev unstable; do
-        if git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" merge-base HEAD "origin/$ref" >/dev/null 2>&1; then
+        if product_git merge-base HEAD "origin/$ref" >/dev/null 2>&1; then
             return 0
         fi
     done
     # An unrelated history alone is not permission to replace it: prove legacy ancestry.
-    git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" fetch --no-tags --atomic \
+    product_git fetch --no-tags --atomic \
         https://github.com/abeiro/HerikaServer.git \
         '+refs/heads/aiagent:refs/dwemerdistro/legacy-herika/aiagent' \
         '+refs/heads/dev:refs/dwemerdistro/legacy-herika/dev' \
         '+refs/heads/unstable:refs/dwemerdistro/legacy-herika/unstable' \
         || fail "Could not verify the old HerikaServer history; no files were replaced."
     for ref in aiagent dev unstable; do
-        if git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" merge-base HEAD "refs/dwemerdistro/legacy-herika/$ref" >/dev/null 2>&1; then
+        if product_git merge-base HEAD "refs/dwemerdistro/legacy-herika/$ref" >/dev/null 2>&1; then
             mark_herika_migration_pending
             return 0
         fi
@@ -118,7 +149,7 @@ recover_herika_checkout() {
     local migration="$STATE_ROOT/herika-org-migration"
     local relative
     [ ! -L "$migration" ] && [ -f "$migration/pending" ] || fail "Invalid migration state."
-    case "$(git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" remote get-url origin)" in
+    case "$(product_git remote get-url origin)" in
         https://github.com/Dwemer-Dynamics/HerikaServer.git|https://github.com/Dwemer-Dynamics/HerikaServer|git@github.com:Dwemer-Dynamics/HerikaServer.git) ;;
         *) fail "Migration is pending, but origin is now custom. No source files were replaced." ;;
     esac
@@ -131,9 +162,9 @@ recover_herika_checkout() {
             && mv "$migration/checkout.tar.tmp" "$migration/checkout.tar" \
             || fail "Could not back up HerikaServer; no source files were replaced."
         # Preserve untracked/ignored files unless the new release owns that source path.
-        git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" ls-files --others -z > "$migration/candidates" \
+        product_git ls-files --others -z > "$migration/candidates" \
             || fail "Could not enumerate HerikaServer runtime files."
-        git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" ls-files -z \
+        product_git ls-files -z \
             'conf/conf.php' 'conf/character_map.json' 'conf/conf_*.php' 'uploads/*' 'data/voices/*' 'soundcache/*' 'log/*' \
             >> "$migration/candidates" || fail "Could not enumerate tracked runtime files."
         : > "$migration/runtime-files"
@@ -144,7 +175,7 @@ recover_herika_checkout() {
                 conf/conf.php|conf/character_map.json|conf/conf_*.php|uploads/*|data/voices/*|soundcache/*|log/*)
                     printf '%s\0' "$relative" >> "$migration/runtime-files" ;;
                 *)
-                    if ! git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" cat-file -e "origin/$branch:$relative" 2>/dev/null; then
+                    if ! product_git cat-file -e "origin/$branch:$relative" 2>/dev/null; then
                         printf '%s\0' "$relative" >> "$migration/runtime-files"
                     else
                         info "A local file conflicts with the new release; its original is retained in the migration backup."
@@ -158,12 +189,12 @@ recover_herika_checkout() {
             && touch "$migration/backup-ready" || fail "Could not finalize migration backup."
     fi
     info "Switching HerikaServer to Dwemer Dynamics. Original files remain in $migration/checkout.tar."
-    git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" checkout --force -B "$branch" "origin/$branch" \
+    product_git checkout --force -B "$branch" "origin/$branch" \
         || fail "Migration checkout failed. The original checkout is retained in $migration/checkout.tar."
     # Tar refuses traversal through symlink parents; do not weaken that protection.
     tar -C "$PRODUCT_ROOT" -xpf "$migration/runtime.tar" \
         || fail "Could not restore runtime files; retain $migration and retry migration."
-    git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" rev-parse HEAD > "$migration/checkout-ready.tmp" \
+    product_git rev-parse HEAD > "$migration/checkout-ready.tmp" \
         && mv "$migration/checkout-ready.tmp" "$migration/checkout-ready" \
         || fail "Could not record migration checkout completion."
 }
@@ -172,7 +203,7 @@ recover_herika_checkout() {
 complete_herika_migration() {
     local migration="$STATE_ROOT/herika-org-migration"
     [ "$PRODUCT" = herika ] && [ -f "$migration/pending" ] && [ -f "$migration/checkout-ready" ] || return 0
-    git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" rev-parse HEAD > "$migration/complete.tmp" \
+    product_git rev-parse HEAD > "$migration/complete.tmp" \
         && mv "$migration/complete.tmp" "$migration/complete" \
         || fail "Could not record migration completion."
     rm -f "$migration/pending"
@@ -375,7 +406,7 @@ migrate_product_repository_origin() {
     [ "$PRODUCT" = "herika" ] || return 0
     [ -d "$PRODUCT_ROOT/.git" ] || return 0
 
-    origin_url="$(git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" remote get-url origin 2>/dev/null || true)"
+    origin_url="$(product_git remote get-url origin 2>/dev/null || true)"
     if [ -z "$origin_url" ]; then
         info "HerikaServer has no origin remote; repository migration was skipped."
         return 0
@@ -389,7 +420,8 @@ migrate_product_repository_origin() {
         https://github.com/abeiro/HerikaServer.git|\
         https://github.com/abeiro/HerikaServer|\
         git@github.com:abeiro/HerikaServer.git)
-            remote_refs="$(git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" \
+            check_product_git_config
+            remote_refs="$(product_git \
                 ls-remote --heads "$PRODUCT_REPOSITORY" \
                 refs/heads/aiagent refs/heads/dev refs/heads/unstable 2>/dev/null)" \
                 || fail "Could not verify the canonical HerikaServer repository; the legacy origin was retained."
@@ -399,13 +431,13 @@ migrate_product_repository_origin() {
             done
 
             mark_herika_migration_pending
-            git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" remote set-url origin "$PRODUCT_REPOSITORY" \
+            product_git remote set-url origin "$PRODUCT_REPOSITORY" \
                 || fail "Could not set the canonical HerikaServer origin; the legacy origin was retained."
-            if ! git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" fetch --no-tags --atomic origin \
+            if ! product_git fetch --no-tags --atomic origin \
                 "+refs/heads/aiagent:refs/remotes/origin/aiagent" \
                 "+refs/heads/dev:refs/remotes/origin/dev" \
                 "+refs/heads/unstable:refs/remotes/origin/unstable"; then
-                git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" remote set-url origin "$origin_url" \
+                product_git remote set-url origin "$origin_url" \
                     || fail "HerikaServer migration failed and the legacy origin could not be restored."
                 fail "Could not fetch the canonical HerikaServer branches; the legacy origin was restored."
             fi
@@ -592,7 +624,7 @@ current_branch() {
     if [ ! -d "$PRODUCT_ROOT/.git" ]; then
         return 0
     fi
-    git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" branch --show-current 2>/dev/null || true
+    product_git branch --show-current 2>/dev/null || true
 }
 
 current_version() {
@@ -1148,7 +1180,7 @@ fail_update_blocked() {
 classify_update_blocker() {
     local branch="$1" checkout_output="$2" path
     local -a candidates=() blocked=()
-    local -a repo_git=(git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" --literal-pathspecs)
+    local -a repo_git=(git "${PRODUCT_GIT_HARDENING[@]}" -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" --literal-pathspecs)
 
     case "$checkout_output" in
         *"untracked working tree files would be"*|*"would lose untracked files"*)
@@ -1197,17 +1229,18 @@ classify_update_blocker() {
 update_repository() {
     local branch="$1"
     [ -d "$PRODUCT_ROOT/.git" ] || fail "$PRODUCT is not installed."
+    check_product_git_config
 
     migrate_product_repository_origin
     info "Updating $PRODUCT on branch $branch."
     # Installs use --single-branch, so fetch the requested channel into an explicit remote-tracking
     # ref before switching between Main and Dev.
-    git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" fetch origin \
+    product_git fetch origin \
         "+refs/heads/$branch:refs/remotes/origin/$branch" \
         || fail "Could not fetch $PRODUCT branch $branch."
     detect_partial_herika_migration "$branch"
     if [ "$PRODUCT" = herika ] && [ -f "$STATE_ROOT/herika-org-migration/pending" ]; then
-        case "$(git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" remote get-url origin)" in
+        case "$(product_git remote get-url origin)" in
             https://github.com/Dwemer-Dynamics/HerikaServer.git|https://github.com/Dwemer-Dynamics/HerikaServer|git@github.com:Dwemer-Dynamics/HerikaServer.git) ;;
             *) fail "Migration is pending, but origin is now custom. No source files were replaced." ;;
         esac
@@ -1216,19 +1249,19 @@ update_repository() {
             return 0
         fi
         # A database failure must not cause the next attempt to discard source edits again.
-        if [ "$(git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" rev-parse HEAD)" = \
-             "$(git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" rev-parse "origin/$branch")" ]; then
+        if [ "$(product_git rev-parse HEAD)" = \
+             "$(product_git rev-parse "origin/$branch")" ]; then
             return 0
         fi
     fi
     if [ "$FORCE_UPDATE" -eq 1 ]; then
         info "Force update enabled; discarding tracked changes in $PRODUCT_ROOT."
-        git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" reset --hard HEAD \
+        product_git reset --hard HEAD \
             || fail "Could not discard tracked changes for $PRODUCT."
     fi
     # Keep Git's refusal in English so a blocked update can be classified; it is still shown.
     local checkout_output checkout_status
-    checkout_output="$(LC_ALL=C git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" \
+    checkout_output="$(LC_ALL=C product_git \
         checkout -B "$branch" "origin/$branch" 2>&1)"
     checkout_status=$?
     [ -z "$checkout_output" ] || printf '%s\n' "$checkout_output" >&2
@@ -1236,7 +1269,7 @@ update_repository() {
         [ "$COMMAND" != update ] || classify_update_blocker "$branch" "$checkout_output"
         fail "Could not select $PRODUCT branch $branch."
     fi
-    git -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" reset --hard "origin/$branch" \
+    product_git reset --hard "origin/$branch" \
         || fail "Could not update $PRODUCT to origin/$branch."
 }
 

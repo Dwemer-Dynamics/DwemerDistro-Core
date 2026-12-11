@@ -523,7 +523,7 @@ preserve_component() {
 # A server is only handed to ddistro_server update, which resets it to origin and re-applies its
 # managed permissions, when that cannot lose local work: preserve_server_ready ROOT BRANCH STATUS_JSON.
 preserve_server_ready() {
-    local PRESERVE_REPO="$1" branch="$2" status_json="$3" current="" old="" new=""
+    local PRESERVE_REPO="$1" branch="$2" status_json="$3" current="" old="" new="" key=""
 
     PRESERVE_DETAIL=""
     if printf '%s' "$status_json" | grep -q '"state":"needs-repair"'; then
@@ -538,12 +538,24 @@ preserve_server_ready() {
         PRESERVE_DETAIL="it is on ${current:-a detached HEAD}, and the server update would switch it to $branch"
         return 1
     fi
-    case "$(preserve_git remote get-url origin 2>/dev/null)" in
-        https://github.com/Dwemer-Dynamics/*|git@github.com:Dwemer-Dynamics/*) ;;
+    # Root fetches below only when the checkout's own config holds plain repository settings (ddistro_server's
+    # check_product_git_config allowlist): other keys there, such as core.sshCommand or url.*.insteadOf, run as root.
+    while IFS= read -r key; do
+        case "$key" in
+            core.repositoryformatversion|core.filemode|core.bare|core.logallrefupdates|core.symlinks|core.ignorecase|core.sharedrepository) ;;
+            remote.*.url|remote.*.pushurl|remote.*.fetch|branch.*.remote|branch.*.merge|branch.*.rebase) ;;
+            *) PRESERVE_DETAIL="its .git/config sets $key, which the server update will not run git with"; return 1 ;;
+        esac
+    done < <(preserve_git config --local --list --name-only 2>/dev/null)
+    case "$(preserve_git config --local --get-all remote.origin.url 2>/dev/null)" in
+        *[[:space:]]*) PRESERVE_DETAIL="its origin is not a Dwemer-Dynamics repository"; return 1 ;;
+        https://github.com/Dwemer-Dynamics/*) ;;
         *) PRESERVE_DETAIL="its origin is not a Dwemer-Dynamics repository"; return 1 ;;
     esac
-    # The same fetch ddistro_server update makes as root.
-    if ! run_privileged_status git -c safe.directory="$PRESERVE_REPO" -C "$PRESERVE_REPO" fetch --quiet origin \
+    # The same fetch ddistro_server update makes as root, with the same options so the checkout's own config
+    # runs no fsmonitor command, hook or pager as root and its replace refs are ignored.
+    if ! run_privileged_status git --no-pager --no-replace-objects -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+            -c safe.directory="$PRESERVE_REPO" -C "$PRESERVE_REPO" fetch --quiet origin \
             "+refs/heads/$branch:refs/remotes/origin/$branch" \
         || ! old=$(preserve_git rev-parse --verify -q 'HEAD^{commit}') \
         || ! new=$(preserve_git rev-parse --verify -q "refs/remotes/origin/$branch^{commit}"); then
