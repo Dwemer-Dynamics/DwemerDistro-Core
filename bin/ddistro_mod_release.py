@@ -444,6 +444,8 @@ def command(manager, args):
                 result = m.run(["python3", os.path.abspath(__file__), "--apply", stage, folder, receipt], user=m.APP_USER, timeout=900)
                 if result.returncode:
                     raise ValueError("Package files could not be applied. Retry the same release; private data was kept.")
+                # dwemer applied the files in its own group; restore the dwemer:www-data contract before config and health.
+                m.apply_permissions(folder)
                 if not m.database_exists(entry["database"]):
                     m.create_database(entry["database"])
                 m.write_config_if_missing(folder, manifest, template, mod_id)
