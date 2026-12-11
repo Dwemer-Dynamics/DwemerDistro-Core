@@ -107,7 +107,7 @@ security that has `id`, `label` and nullable `shared_key_id`, and the server's d
 or 16+ form; naming only the three columns is not enough. The shared metadata role must not be able to
 read `api_key`, write either relation or use their owner role. Core then grants the role `CONNECT`, schema
 `USAGE` and `SELECT` on the view only, re-checks those limits, checks that it can read the view and
-registers `chim`. A changed database is refused. `prepare-legacy` only re-grants an enrolled database; it
+registers `chim4`. A changed database is refused. `prepare-legacy` only re-grants an enrolled database; it
 never enrolls one, and an unavailable database keeps its entry so deletion fails closed.
 
 Deletion counts every badge holding the key, used by a connector or not. CHIM 4 checks `CAPABILITIES` for

@@ -30,13 +30,13 @@ class DiagnosticLogPolicy(unittest.TestCase):
     def test_chim_id_reaches_the_read_only_cli_exactly(self):
         cli = load("ddistro")
         identity = "550e8400-e29b-41d4-a716-446655440000"
-        argv = agent.tool_argv({"operation": "logs", "log_source": "chim", "id": identity})
-        self.assertEqual(argv, ["logs", "chim", "--lines", "50", "--id", identity])
+        argv = agent.tool_argv({"operation": "logs", "log_source": "chim4", "id": identity})
+        self.assertEqual(argv, ["logs", "chim4", "--lines", "50", "--id", identity])
         self.assertEqual(cli.parse_command(argv, {})["id"], identity)
         with self.assertRaises(agent.PolicyError):
             agent.tool_argv({"operation": "logs", "log_source": "apache", "id": identity})
         with self.assertRaises(cli.CliError):
-            cli.parse_command(["logs", "chim", "--id", "/arbitrary/path"], {})
+            cli.parse_command(["logs", "chim4", "--id", "/arbitrary/path"], {})
 
 
 class GamePolicy(unittest.TestCase):
@@ -1027,7 +1027,7 @@ class WebOperations(unittest.TestCase):
         self.app.agent = types.SimpleNamespace(run_ddistro=self.fake_ddistro)
         self.handler = api.Handler.__new__(api.Handler)
         self.handler.server = types.SimpleNamespace(app=self.app)
-        self.token_file = api.TOKEN_DIR + "/chim.token"
+        self.token_file = api.TOKEN_DIR + "/chim4.token"
 
     def tearDown(self):
         self.app.store.db.close()
@@ -1037,7 +1037,7 @@ class WebOperations(unittest.TestCase):
 
     def fake_ddistro(self, argv):
         self.calls.append(argv)
-        task, thread = api.web_binding("chim")
+        task, thread = api.web_binding("chim4")
         plan = {"receipt_id": "a" * 32, "plan_sha256": "b" * 64, "target": "apache", "verb": "restart",
                 "task_id": task, "thread_id": thread, "summary": ["Restart Apache web server (apache)"]}
         if argv[:2] == ["operations", "preview"]:
@@ -1048,7 +1048,7 @@ class WebOperations(unittest.TestCase):
 
     def register(self):
         with patch("sys.stdout", io.StringIO()) as output:
-            api.register_web(self.app.store, "chim", self.token_file, self.group)
+            api.register_web(self.app.store, "chim4", self.token_file, self.group)
         return json.loads(output.getvalue())
 
     def test_register_web_writes_only_the_token_privately_and_rotates(self):
@@ -1057,12 +1057,12 @@ class WebOperations(unittest.TestCase):
         self.assertEqual(Path(self.token_file).stat().st_mode & 0o777, 0o640)
         self.assertEqual(Path(api.TOKEN_DIR).stat().st_mode & 0o777, 0o750)
         self.assertRegex(token, r"^[A-Za-z0-9_-]{40,}$")
-        row = self.app.store.rows("SELECT kind, digest FROM clients WHERE id='chim'")[0]
+        row = self.app.store.rows("SELECT kind, digest FROM clients WHERE id='chim4'")[0]
         self.assertEqual(row["kind"], "web")
         self.assertTrue(self.register()["rotated"])
         self.assertNotEqual(Path(self.token_file).read_text(), token)
-        self.assertNotEqual(self.app.store.rows("SELECT digest FROM clients WHERE id='chim'")[0]["digest"], row["digest"])
-        self.assertEqual([p.name for p in Path(api.TOKEN_DIR).iterdir()], ["chim.token"])
+        self.assertNotEqual(self.app.store.rows("SELECT digest FROM clients WHERE id='chim4'")[0]["digest"], row["digest"])
+        self.assertEqual([p.name for p in Path(api.TOKEN_DIR).iterdir()], ["chim4.token"])
 
     def test_register_web_refuses_chat_clients_and_other_paths(self):
         self.app.store.write("INSERT INTO clients(id, digest) VALUES('game-a','x')")
@@ -1071,7 +1071,7 @@ class WebOperations(unittest.TestCase):
         self.assertEqual(error.exception.code, "client_exists_revoke_first")
         for path in ("/etc/passwd", api.TOKEN_DIR + "/../x.token", api.TOKEN_DIR + "/Chim.txt"):
             with self.assertRaises(api.ApiError) as error:
-                api.register_web(self.app.store, "chim", path, self.group)
+                api.register_web(self.app.store, "chim4", path, self.group)
             self.assertEqual(error.exception.code, "invalid_token_file")
 
     def test_only_web_tokens_authenticate_as_web(self):
@@ -1079,7 +1079,7 @@ class WebOperations(unittest.TestCase):
         self.app.store.write("INSERT INTO clients(id, digest) VALUES('game-a', ?)",
                              (__import__("hashlib").sha256(b"chat-token").hexdigest(),))
         self.handler.headers = {"Authorization": "Bearer " + Path(self.token_file).read_text()}
-        self.assertEqual(self.handler.authenticate(), ("chim", "web"))
+        self.assertEqual(self.handler.authenticate(), ("chim4", "web"))
         self.handler.headers = {"Authorization": "Bearer chat-token"}
         self.assertEqual(self.handler.authenticate(), ("game-a", "game"))
 
@@ -1090,7 +1090,7 @@ class WebOperations(unittest.TestCase):
                 self.handler.route(method, path, {}, "game-a", "game")
             self.assertEqual(error.exception.status, 403)
         self.assertEqual(self.calls, [])
-        result = self.handler.route("GET", "/v1/capabilities", {}, "chim", "web")
+        result = self.handler.route("GET", "/v1/capabilities", {}, "chim4", "web")
         self.assertEqual((result["kind"], result["permissions"], result["operations"]),
                          ("web", ["chat", "operations"], {"revision": 1}))
 
@@ -1099,16 +1099,16 @@ class WebOperations(unittest.TestCase):
                      {"target": "apache", "verb": ["restart"]}, {"target": "../x", "verb": "restart"},
                      {"target": "herika", "verb": "update", "branch": "a/../b"}):
             with self.assertRaises(api.ApiError) as error:
-                self.handler.route("POST", "/v1/operations/preview", body, "chim", "web")
+                self.handler.route("POST", "/v1/operations/preview", body, "chim4", "web")
             self.assertEqual((error.exception.status, error.exception.code["code"]), (400, "invalid_arguments"))
         for verb in ("install", "uninstall", "repair"):
             with self.assertRaises(api.ApiError) as error:
-                self.handler.route("POST", "/v1/operations/preview", {"target": "herika", "verb": verb}, "chim", "web")
+                self.handler.route("POST", "/v1/operations/preview", {"target": "herika", "verb": verb}, "chim4", "web")
             self.assertEqual(error.exception.code["code"], "unsupported")
         for body in ({"receipt": "a" * 32}, {"receipt": "A" * 32, "plan_sha256": "b" * 64},
                      {"receipt": "a" * 32, "plan_sha256": "b" * 64, "force": True}):
             with self.assertRaises(api.ApiError) as error:
-                self.handler.route("POST", "/v1/operations/apply", body, "chim", "web")
+                self.handler.route("POST", "/v1/operations/apply", body, "chim4", "web")
             self.assertEqual(error.exception.status, 400)
         self.assertEqual(self.calls, [])
         with self.assertRaises(ValueError):
@@ -1116,15 +1116,15 @@ class WebOperations(unittest.TestCase):
 
     def test_preview_then_apply_runs_the_bound_receipt_once(self):
         preview = self.handler.route("POST", "/v1/operations/preview", {"target": "apache", "verb": "restart"},
-                                     "chim", "web")
-        task, thread = api.web_binding("chim")
+                                     "chim4", "web")
+        task, thread = api.web_binding("chim4")
         self.assertEqual(self.calls[0], ["operations", "preview", "--target", "apache", "--verb", "restart",
                                          "--task", task, "--thread", thread])
         self.assertEqual(set(preview), {"receipt", "plan_sha256", "summary", "expires_at", "impact"})
         body = {"receipt": preview["receipt"], "plan_sha256": preview["plan_sha256"]}
-        result = self.handler.route("POST", "/v1/operations/apply", body, "chim", "web")
+        result = self.handler.route("POST", "/v1/operations/apply", body, "chim4", "web")
         self.assertEqual((result["state"], result["verified"]), ("verified", True))
-        self.assertEqual(self.handler.route("POST", "/v1/operations/apply", body, "chim", "web"), result)
+        self.assertEqual(self.handler.route("POST", "/v1/operations/apply", body, "chim4", "web"), result)
         self.assertEqual(len([argv for argv in self.calls if argv[1] == "apply"]), 1)
         other = self.handler.route("POST", "/v1/operations/apply", body, "other-web", "web")
         self.assertEqual(other["state"], "not_executed")

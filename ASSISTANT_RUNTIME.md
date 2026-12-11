@@ -935,7 +935,7 @@ drains an already-running idle API but refuses queued requests and running jobs.
 An existing distro sign-in never restarts the API for credential reuse.
 
 For CHIM 4, use the read-only tool with `operation: "logs"` and
-`log_source: "chim"`. Set `id` to an exact request, message, chain,
+`log_source: "chim4"`. Set `id` to an exact request, message, chain,
 session or LLM log ID to trace events across the journal. Omit `log` for
 that combined trace, or select an allowlisted name from `log_targets`.
 This reads the sanitized offline export. Full model request and response

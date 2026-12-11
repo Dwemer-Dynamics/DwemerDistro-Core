@@ -111,7 +111,7 @@ final class DistroSharedKeys {
                     }
                     continue;
                 }
-                if ($product['id'] === 'chim') {
+                if ($product['id'] === 'chim4') {
                     // Badges have no enabled state: every badge holding a reference counts, used by a connector or not.
                     $query = 'SELECT id, label, shared_key_id::text FROM public.' . self::CHIM_REFERENCES
                         . ' WHERE shared_key_id IS NOT NULL'
@@ -119,7 +119,7 @@ final class DistroSharedKeys {
                     foreach (self::boundedRows($connection, $query, $keyId) as $row) {
                         $usage[] = ['key_id' => $row['shared_key_id'], 'connection_id' => (int)$row['id'],
                             'label' => 'CHIM 4: ' . $row['label'] . ' (key)', 'status' => 'active',
-                            'product' => 'chim', 'table' => self::CHIM_REFERENCES];
+                            'product' => 'chim4', 'table' => self::CHIM_REFERENCES];
                     }
                     continue;
                 }
@@ -212,7 +212,7 @@ final class DistroSharedKeys {
             }
             [$keys, $origin] = self::manager($kind, $endpoint);
             $authorize = static fn (): array => self::chimAuthorize($keys, $keyId, $provider, $kind, $origin);
-            return self::bindReference('chim', [self::CHIM_REFERENCES, self::CHIM_BADGES], $db, $keys, $keyId, $origin,
+            return self::bindReference('chim4', [self::CHIM_REFERENCES, self::CHIM_BADGES], $db, $keys, $keyId, $origin,
                 $provider, $authorize, $write);
         } catch (Throwable) {
             throw new RuntimeException('Shared API key binding unavailable');
@@ -305,7 +305,7 @@ final class DistroSharedKeys {
                 if ($id === null) {
                     return ['outcome' => 'conflict', 'id' => null];
                 }
-                if ($productId !== 'chim') {
+                if ($productId !== 'chim4') {
                     if (!is_string($id)) {
                         throw new RuntimeException();
                     }
@@ -460,7 +460,7 @@ final class DistroSharedKeys {
             $entry = $product['legacy_shared_keys'];
             // The display column goes into SQL, so it must be a plain identifier.
             if (!is_string($product['id'] ?? null) || preg_match('/^[a-z][a-z0-9]*$/D', $product['id']) !== 1
-                || in_array($product['id'], ['soulkiller', 'synth', 'chim'], true) || isset($found[$product['id']])
+                || in_array($product['id'], ['soulkiller', 'synth', 'chim4'], true) || isset($found[$product['id']])
                 || !is_array($entry) || !is_string($entry['label'] ?? null)
                 || preg_match('/^[^\x00-\x1f\x7f]{1,40}$/Du', $entry['label']) !== 1
                 || !is_string($entry['label_column'] ?? null)
@@ -487,7 +487,7 @@ final class DistroSharedKeys {
         }
         $products = [];
         foreach ($registry['products'] as $product) {
-            if (!is_array($product) || !in_array($product['id'] ?? null, [...array_keys(self::legacyProducts()), 'soulkiller', 'synth', 'chim'], true)
+            if (!is_array($product) || !in_array($product['id'] ?? null, [...array_keys(self::legacyProducts()), 'soulkiller', 'synth', 'chim4'], true)
                 || !is_string($product['database'] ?? null)
                 || preg_match('/^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/D', $product['database']) !== 1
                 || isset($products[$product['id']])) {
@@ -497,25 +497,25 @@ final class DistroSharedKeys {
             $allowed = match ($product['id']) {
                 'soulkiller' => [self::SAVED_CONNECTORS],
                 'synth' => [self::SYNTH_REFERENCES],
-                'chim' => [self::CHIM_REFERENCES],
+                'chim4' => [self::CHIM_REFERENCES],
                 default => ['core_api_badge', 'core_llm_connector', 'core_tts_connector'],
             };
             if (!is_array($tables) || count($tables) > 3 || count(array_unique($tables)) !== count($tables)
-                || array_diff($tables, $allowed) !== [] || (in_array($product['id'], ['soulkiller', 'synth', 'chim'], true) && $tables !== $allowed)) {
+                || array_diff($tables, $allowed) !== [] || (in_array($product['id'], ['soulkiller', 'synth', 'chim4'], true) && $tables !== $allowed)) {
                 throw new RuntimeException('Shared key usage is unavailable');
             }
             if ($product['id'] === 'synth' && $product['database'] !== self::SYNTH_DATABASE) {
                 throw new RuntimeException('Shared key usage is unavailable');
             }
             // CHIM 4's database is configurable: enrollment validates it, and it may never alias another consumer or the store.
-            if ($product['id'] === 'chim' && (preg_match('/^[a-z_][a-z0-9_]{0,62}$/D', $product['database']) !== 1
+            if ($product['id'] === 'chim4' && (preg_match('/^[a-z_][a-z0-9_]{0,62}$/D', $product['database']) !== 1
                 || in_array($product['database'], ['postgres', 'template0', 'template1', self::SYNTH_DATABASE, $storeIdentity['database']], true)
                 || str_starts_with($product['database'], 'custom_'))) {
                 throw new RuntimeException('Shared key usage is unavailable');
             }
             $products[$product['id']] = ['id' => $product['id'], 'database' => $product['database'], 'tables' => $tables];
         }
-        if (isset($products['chim']) && count(array_keys(array_column($products, 'database'), $products['chim']['database'], true)) !== 1) {
+        if (isset($products['chim4']) && count(array_keys(array_column($products, 'database'), $products['chim4']['database'], true)) !== 1) {
             throw new RuntimeException('Shared key usage is unavailable');
         }
         return array_values($products);

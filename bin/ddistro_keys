@@ -364,7 +364,7 @@ def prepare_synth(role, entries, warnings):
 def prepare_chim(role, env, entries, warnings, requested):
     """Enroll the requested CHIM 4 database, or re-grant the enrolled one when requested is None. Never changes its schema.
     Returns True once the metadata role reads its reference view and the entry is set; an existing entry is never dropped."""
-    prior = entries.get('chim')
+    prior = entries.get('chim4')
     database = requested if requested is not None else (prior or {}).get('database')
     if database is None:
         return False
@@ -373,7 +373,7 @@ def prepare_chim(role, env, entries, warnings, requested):
     if requested is not None:
         if prior and prior['database'] != requested:
             raise Refusal('A registered server database changed; preserve and repair its existing references first')
-        others = {entry.get('database') for name, entry in entries.items() if name != 'chim'}
+        others = {entry.get('database') for name, entry in entries.items() if name != 'chim4'}
         others.update(access_policy().DB_PRODUCTS.values())
         if (requested in CHIM_RESERVED or requested in others or requested.startswith('custom_')
                 or requested == env.get('CHIM_SHARED_DB_NAME')):
@@ -385,14 +385,14 @@ def prepare_chim(role, env, entries, warnings, requested):
         sql(database, 'BEGIN; SET LOCAL lock_timeout=2000; SET LOCAL statement_timeout=10000;\n'
             + CHIM_REFERENCE_SQL.replace('__DATABASE__', '"' + database + '"').replace('__ROLE_NAME__', role)
             .replace('__ROLE__', '"' + role + '"') + '\nCOMMIT;')
-        if not run('guard-ready', {'database': database, 'product': 'chim'})['ok']:
+        if not run('guard-ready', {'database': database, 'product': 'chim4'})['ok']:
             raise Refusal('CHIM 4 metadata role cannot read key references')
     except (Refusal, subprocess.TimeoutExpired):
         # A registered database that can no longer be scanned keeps its entry, so deletion fails closed.
         warnings.append('CHIM 4 key references are unavailable; existing references stay protected' if prior
                         else 'CHIM 4: update CHIM 4 and run its database migrations for shared-key support; existing keys remain unchanged')
         return False
-    entries['chim'] = {'id': 'chim', 'database': database, 'tables': [CHIM_REFERENCES]}
+    entries['chim4'] = {'id': 'chim4', 'database': database, 'tables': [CHIM_REFERENCES]}
     return True
 
 
