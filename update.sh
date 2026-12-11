@@ -165,6 +165,14 @@ RETIRED_SCRIPTS
     else
         chmod +x /usr/local/bin/* 2>/dev/null
     fi
+    install -d -o root -g root -m 755 /usr/local/lib/dwemerdistro || exit 1
+    # The official product registry. Installed tools read only this root-owned copy, so it must
+    # be in place before anything below runs ddistro_server or the Python helpers.
+    install -o root -g root -m 644 /home/dwemer/dwemerdistro/etc/dwemerdistro-products.json /usr/local/lib/dwemerdistro/products.json || exit 1
+    if ! runuser -u dwemer -- python3 -c 'import json, sys; sys.exit(not isinstance(json.load(open(sys.argv[1]))["products"], list))' /usr/local/lib/dwemerdistro/products.json; then
+        print_error "Product registry is not readable by dwemer"
+        exit 1
+    fi
     install -o root -g root -m 755 /home/dwemer/dwemerdistro/bin/ddistro_pg17_maintenance /usr/local/bin/ddistro_pg17_maintenance || exit 1
     install -o root -g root -m 755 /home/dwemer/dwemerdistro/bin/ddistro_stage_pg17 /usr/local/bin/ddistro_stage_pg17 || exit 1
     # Root-only Debian 13 upgrade helper. Installed here, run only by the Launcher's OS maintenance.
@@ -221,7 +229,6 @@ RETIRED_SCRIPTS
         fi
         rm -f "$dashboard_keys_rule"
     fi
-    install -d -o root -g root -m 755 /usr/local/lib/dwemerdistro || exit 1
     install -o root -g root -m 644 /home/dwemer/dwemerdistro/bin/ddistro_keys.php /usr/local/lib/dwemerdistro/keys.php || exit 1
     install -o root -g root -m 644 /home/dwemer/dwemerdistro/bin/ddistro_native_keys.php /usr/local/lib/dwemerdistro/native_keys.php || exit 1
     install -o root -g root -m 644 /home/dwemer/dwemerdistro/bin/ddistro_shared_keys.php /usr/local/lib/dwemerdistro/shared_keys.php || exit 1
@@ -329,7 +336,7 @@ install_shipped_config() {
 
 print_step "Copying configuration files to /etc"
 find /home/dwemer/dwemerdistro/etc/ -type f ! -name "php.ini" ! -name "dwemerdistro_services.conf" \
-    ! -name "dwemerdistro-lmstudio.json" ! -name "cuda_config" -exec cp {} /etc/ \; 2>/dev/null
+    ! -name "dwemerdistro-lmstudio.json" ! -name "cuda_config" ! -name "dwemerdistro-products.json" -exec cp {} /etc/ \; 2>/dev/null
 if [ $? -eq 0 ]; then
     # The LM Studio helper runs as dwemer and must read the public model catalog. The hash is the
     # catalog shipped before the recorded baseline (v1.0.7 and v1.0.8).

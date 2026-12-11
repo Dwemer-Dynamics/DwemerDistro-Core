@@ -37,10 +37,28 @@ CLI_PATH = "/usr/local/bin/ddistro"  # foundation sanitizer, status, and log rea
 ACCESS_PATH = "/usr/local/bin/ddistro_access"  # code-owned root policy; the only source of v2 change roots
 PHP = "/usr/bin/php"
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Official products come from one registry. An installed copy reads only the root-owned file;
+# a checkout run (tests, development) reads the registry beside it.
+def load_products():
+    here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(here, "..", "etc", "dwemerdistro-products.json")
+    if here == "/usr/local/bin":
+        path = "/usr/local/lib/dwemerdistro/products.json"
+    try:
+        with open(path, encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if here == "/usr/local/bin" and (info.st_uid != 0 or info.st_mode & 0o022):
+                raise ValueError("must be owned by root and writable only by root")
+            return json.load(handle)["products"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise SystemExit(f"[FAIL] The product registry {path} is unusable: {error}")
+
+
 # Only HerikaServer is editable so far; other products are refused rather than guessed.
 PRODUCT_ROOTS = {"herika": "/var/www/html/HerikaServer"}
-KNOWN_PRODUCTS = ("herika", "lorkhan", "stobe", "dialectic", "reign")
-ALIASES = {"chim": "herika", "skyrim": "herika", "kenshi": "stobe", "fnv": "dialectic", "ttw": "dialectic"}
+REGISTRY_PRODUCTS = load_products()
+KNOWN_PRODUCTS = tuple(product["id"] for product in REGISTRY_PRODUCTS)
+ALIASES = {alias: product["id"] for product in REGISTRY_PRODUCTS for alias in product["aliases"]}
 SCRATCH_USERS = ("ddagent", "dwemer")
 AGENT_USER = "ddagent"  # assistant runtime account; its group may search task folders (ASSISTANT_RUNTIME.md)
 TRAVERSE_MODE = 0o710
