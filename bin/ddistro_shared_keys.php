@@ -12,17 +12,17 @@ use ChimServer\Core\SettingsManager\SettingsRegistry;
 final class DistroSharedKeys {
     public const REGISTRY = '/etc/dwemer/shared-key-consumers.json';
     /**
-     * Callers check this before relying on STT resolution or guarded saved-connector binding. chevo_badge_binding is
-     * CHEVO's whole contract: bindChevoBadge, resolveChevo (including itt) and chevoKeyCatalog.
+     * Callers check this before relying on STT resolution or guarded saved-connector binding. chim_badge_binding is
+     * CHIM 4's whole contract: bindChimBadge, resolveChim (including itt) and chimKeyCatalog.
      */
-    public const CAPABILITIES = ['stt', 'saved_connector_binding', 'chevo_badge_binding'];
+    public const CAPABILITIES = ['stt', 'saved_connector_binding', 'chim_badge_binding'];
     /**
      * Providers whose key may also serve speech-to-text, at the key's own exact origin. The manager keeps one immutable
      * kind per provider; STT reuses that stored kind only for these providers, never by retrying llm/tts or by label.
      */
     public const STT_PROVIDERS = ['openai', 'deepgram', 'inworld', 'custom_openai'];
     /**
-     * CHEVO only: providers whose key may serve image-to-text, for CHEVO's chat-completions vision drivers openrouter,
+     * CHIM 4 only: providers whose key may serve image-to-text, for CHIM 4's chat-completions vision drivers openrouter,
      * openai and local (an OpenAI-compatible service registered as custom_openai). Same stored-kind and exact-origin
      * rules as STT; resolve() and bindSavedConnector() never accept itt.
      */
@@ -31,9 +31,9 @@ final class DistroSharedKeys {
     /** SYNTH publishes the shared keys its connectors use through this view of its own database (migration Version20261116100000). */
     private const SYNTH_REFERENCES = 'synth_key_references';
     private const SYNTH_DATABASE = 'synth';
-    /** CHEVO's own migration publishes its badge references here (id, label, shared_key_id of core_api_badge only). */
-    private const CHEVO_REFERENCES = 'chevo_key_references';
-    private const CHEVO_BADGES = 'core_api_badge';
+    /** CHIM 4's own migration publishes its badge references here (id, label, shared_key_id of core_api_badge only). */
+    private const CHIM_REFERENCES = 'chim_key_references';
+    private const CHIM_BADGES = 'core_api_badge';
 
     /** Preparation checks actual metadata-role access before adding a database to the deletion registry. */
     public static function checkSavedConnectorDatabase(string $database): void {
@@ -62,15 +62,15 @@ final class DistroSharedKeys {
         }
     }
 
-    /** CHEVO readiness: the metadata role must read the badge reference view of the one database being enrolled. */
-    public static function checkChevoDatabase(string $database): void {
+    /** CHIM 4 readiness: the metadata role must read the badge reference view of the one database being enrolled. */
+    public static function checkChimDatabase(string $database): void {
         self::loadConfiguration();
         if (preg_match('/^[a-z_][a-z0-9_]{0,62}$/D', $database) !== 1) {
-            throw new RuntimeException('Invalid CHEVO database');
+            throw new RuntimeException('Invalid CHIM 4 database');
         }
         $connection = self::connect($database);
         try {
-            self::boundedRows($connection, 'SELECT id, label, shared_key_id FROM public.' . self::CHEVO_REFERENCES
+            self::boundedRows($connection, 'SELECT id, label, shared_key_id FROM public.' . self::CHIM_REFERENCES
                 . ' WHERE shared_key_id IS NOT NULL LIMIT 129', null);
         } finally {
             pg_close($connection);
@@ -111,15 +111,15 @@ final class DistroSharedKeys {
                     }
                     continue;
                 }
-                if ($product['id'] === 'chevo') {
+                if ($product['id'] === 'chim') {
                     // Badges have no enabled state: every badge holding a reference counts, used by a connector or not.
-                    $query = 'SELECT id, label, shared_key_id::text FROM public.' . self::CHEVO_REFERENCES
+                    $query = 'SELECT id, label, shared_key_id::text FROM public.' . self::CHIM_REFERENCES
                         . ' WHERE shared_key_id IS NOT NULL'
                         . ($keyId === null ? '' : ' AND shared_key_id = $1::uuid') . ' ORDER BY id LIMIT 129';
                     foreach (self::boundedRows($connection, $query, $keyId) as $row) {
                         $usage[] = ['key_id' => $row['shared_key_id'], 'connection_id' => (int)$row['id'],
-                            'label' => 'CHEVO: ' . $row['label'] . ' (key)', 'status' => 'active',
-                            'product' => 'chevo', 'table' => self::CHEVO_REFERENCES];
+                            'label' => 'CHIM 4: ' . $row['label'] . ' (key)', 'status' => 'active',
+                            'product' => 'chim', 'table' => self::CHIM_REFERENCES];
                     }
                     continue;
                 }
@@ -193,9 +193,9 @@ final class DistroSharedKeys {
     }
 
     /**
-     * CHEVO badges: the bindSavedConnector contract for one core_api_badge row of the registered CHEVO database, on
-     * CHEVO's own Doctrine pdo_pgsql connection ($entityManager->getConnection()->getNativeConnection()); no second
-     * writer connection is opened. $provider is the provider CHEVO's driver policy requires for the connector the badge
+     * CHIM 4 badges: the bindSavedConnector contract for one core_api_badge row of the registered CHIM 4 database, on
+     * CHIM 4's own Doctrine pdo_pgsql connection ($entityManager->getConnection()->getNativeConnection()); no second
+     * writer connection is opened. $provider is the provider CHIM 4's driver policy requires for the connector the badge
      * is chosen for, and $kind (llm, tts, stt or itt) and $endpoint are that connector's kind and saved URL; the key's
      * stored provider must equal $provider exactly, may serve $kind and must be bound to $endpoint's exact origin.
      * $write must run one autocommitted statement on $db that sets that badge's shared_key_id to $keyId and return its
@@ -205,14 +205,14 @@ final class DistroSharedKeys {
      * exception once $write may have run) means the write may have completed: reload, never retry. Other outcomes are
      * the bindSavedConnector refusals plus provider_mismatch, all with nothing written. Never performs HTTP.
      */
-    public static function bindChevoBadge(\PDO $db, string $keyId, string $provider, string $kind, string $endpoint, callable $write): array {
+    public static function bindChimBadge(\PDO $db, string $keyId, string $provider, string $kind, string $endpoint, callable $write): array {
         try {
             if ($db->getAttribute(\PDO::ATTR_DRIVER_NAME) !== 'pgsql') {
                 throw new RuntimeException();
             }
             [$keys, $origin] = self::manager($kind, $endpoint);
-            $authorize = static fn (): array => self::chevoAuthorize($keys, $keyId, $provider, $kind, $origin);
-            return self::bindReference('chevo', [self::CHEVO_REFERENCES, self::CHEVO_BADGES], $db, $keys, $keyId, $origin,
+            $authorize = static fn (): array => self::chimAuthorize($keys, $keyId, $provider, $kind, $origin);
+            return self::bindReference('chim', [self::CHIM_REFERENCES, self::CHIM_BADGES], $db, $keys, $keyId, $origin,
                 $provider, $authorize, $write);
         } catch (Throwable) {
             throw new RuntimeException('Shared API key binding unavailable');
@@ -220,13 +220,13 @@ final class DistroSharedKeys {
     }
 
     /**
-     * CHEVO dispatch: the secret of $keyId for $kind at $endpoint, only when the key's stored provider is exactly the
-     * $provider CHEVO's driver policy requires for that connector. Same refusals and redaction as resolve().
+     * CHIM 4 dispatch: the secret of $keyId for $kind at $endpoint, only when the key's stored provider is exactly the
+     * $provider CHIM 4's driver policy requires for that connector. Same refusals and redaction as resolve().
      */
-    public static function resolveChevo(string $keyId, string $provider, string $kind, string $endpoint): string {
+    public static function resolveChim(string $keyId, string $provider, string $kind, string $endpoint): string {
         try {
             [$keys, $origin] = self::manager($kind, $endpoint);
-            [$outcome, $storedKind] = self::chevoAuthorize($keys, $keyId, $provider, $kind, $origin);
+            [$outcome, $storedKind] = self::chimAuthorize($keys, $keyId, $provider, $kind, $origin);
             $result = $outcome === 'authorized' ? $keys->resolveSecret($keyId, $storedKind, $origin) : null;
             if ($result === null || $result['outcome'] !== 'resolved') {
                 throw new RuntimeException();
@@ -238,10 +238,10 @@ final class DistroSharedKeys {
     }
 
     /**
-     * CHEVO key picker: metadata of the active global keys, each key_id, provider, label and origin only. Never reads a
+     * CHIM 4 key picker: metadata of the active global keys, each key_id, provider, label and origin only. Never reads a
      * secret, a masked preview or any diagnostic; any failure throws one fixed message. Never performs HTTP.
      */
-    public static function chevoKeyCatalog(): array {
+    public static function chimKeyCatalog(): array {
         try {
             self::loadRuntime();
             $listed = ApiKeyManager::fromEnvironment()->listKeys();
@@ -305,7 +305,7 @@ final class DistroSharedKeys {
                 if ($id === null) {
                     return ['outcome' => 'conflict', 'id' => null];
                 }
-                if ($productId !== 'chevo') {
+                if ($productId !== 'chim') {
                     if (!is_string($id)) {
                         throw new RuntimeException();
                     }
@@ -315,7 +315,7 @@ final class DistroSharedKeys {
                     throw new RuntimeException();
                 }
                 // A concurrent delete scans with its own connection after this lock is released: prove it will see this row.
-                return self::chevoReferenceVisible($database, $id, $keyId)
+                return self::chimReferenceVisible($database, $id, $keyId)
                     ? ['outcome' => 'bound', 'id' => $id] : ['outcome' => 'unknown', 'id' => null];
             });
             return $locked['outcome'] === 'locked' ? $locked['result'] : ['outcome' => $locked['outcome'], 'id' => null];
@@ -324,15 +324,15 @@ final class DistroSharedKeys {
         }
     }
 
-    /** Whether the guard's metadata connection reads badge $id referencing $keyId in the registered CHEVO database. */
-    private static function chevoReferenceVisible(string $database, int $id, string $keyId): bool {
+    /** Whether the guard's metadata connection reads badge $id referencing $keyId in the registered CHIM 4 database. */
+    private static function chimReferenceVisible(string $database, int $id, string $keyId): bool {
         try {
             $connection = self::connect($database);
         } catch (Throwable) {
             return false;
         }
         try {
-            $result = @pg_query_params($connection, 'SELECT 1 FROM public.' . self::CHEVO_REFERENCES
+            $result = @pg_query_params($connection, 'SELECT 1 FROM public.' . self::CHIM_REFERENCES
                 . ' WHERE id = $1::integer AND shared_key_id = $2::uuid', [$id, $keyId]);
             return $result !== false && pg_num_rows($result) === 1;
         } finally {
@@ -353,11 +353,11 @@ final class DistroSharedKeys {
     }
 
     /**
-     * CHEVO: ['authorized', stored kind] when $provider may serve $kind and the key's immutable metadata names exactly
+     * CHIM 4: ['authorized', stored kind] when $provider may serve $kind and the key's immutable metadata names exactly
      * $provider at $origin; otherwise [unsupported|missing|revoked|provider_mismatch|origin_mismatch, null]. The pinned
      * manager still re-checks the stored kind, exact origin and active status when it resolves or locks the key.
      */
-    private static function chevoAuthorize(ApiKeyManager $keys, string $keyId, string $provider, string $kind, string $origin): array {
+    private static function chimAuthorize(ApiKeyManager $keys, string $keyId, string $provider, string $kind, string $origin): array {
         $capable = match ($kind) {
             'stt' => in_array($provider, self::STT_PROVIDERS, true),
             'itt' => in_array($provider, self::ITT_PROVIDERS, true),
@@ -460,7 +460,7 @@ final class DistroSharedKeys {
             $entry = $product['legacy_shared_keys'];
             // The display column goes into SQL, so it must be a plain identifier.
             if (!is_string($product['id'] ?? null) || preg_match('/^[a-z][a-z0-9]*$/D', $product['id']) !== 1
-                || in_array($product['id'], ['soulkiller', 'synth', 'chevo'], true) || isset($found[$product['id']])
+                || in_array($product['id'], ['soulkiller', 'synth', 'chim'], true) || isset($found[$product['id']])
                 || !is_array($entry) || !is_string($entry['label'] ?? null)
                 || preg_match('/^[^\x00-\x1f\x7f]{1,40}$/Du', $entry['label']) !== 1
                 || !is_string($entry['label_column'] ?? null)
@@ -487,7 +487,7 @@ final class DistroSharedKeys {
         }
         $products = [];
         foreach ($registry['products'] as $product) {
-            if (!is_array($product) || !in_array($product['id'] ?? null, [...array_keys(self::legacyProducts()), 'soulkiller', 'synth', 'chevo'], true)
+            if (!is_array($product) || !in_array($product['id'] ?? null, [...array_keys(self::legacyProducts()), 'soulkiller', 'synth', 'chim'], true)
                 || !is_string($product['database'] ?? null)
                 || preg_match('/^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/D', $product['database']) !== 1
                 || isset($products[$product['id']])) {
@@ -497,25 +497,25 @@ final class DistroSharedKeys {
             $allowed = match ($product['id']) {
                 'soulkiller' => [self::SAVED_CONNECTORS],
                 'synth' => [self::SYNTH_REFERENCES],
-                'chevo' => [self::CHEVO_REFERENCES],
+                'chim' => [self::CHIM_REFERENCES],
                 default => ['core_api_badge', 'core_llm_connector', 'core_tts_connector'],
             };
             if (!is_array($tables) || count($tables) > 3 || count(array_unique($tables)) !== count($tables)
-                || array_diff($tables, $allowed) !== [] || (in_array($product['id'], ['soulkiller', 'synth', 'chevo'], true) && $tables !== $allowed)) {
+                || array_diff($tables, $allowed) !== [] || (in_array($product['id'], ['soulkiller', 'synth', 'chim'], true) && $tables !== $allowed)) {
                 throw new RuntimeException('Shared key usage is unavailable');
             }
             if ($product['id'] === 'synth' && $product['database'] !== self::SYNTH_DATABASE) {
                 throw new RuntimeException('Shared key usage is unavailable');
             }
-            // CHEVO's database is configurable: enrollment validates it, and it may never alias another consumer or the store.
-            if ($product['id'] === 'chevo' && (preg_match('/^[a-z_][a-z0-9_]{0,62}$/D', $product['database']) !== 1
+            // CHIM 4's database is configurable: enrollment validates it, and it may never alias another consumer or the store.
+            if ($product['id'] === 'chim' && (preg_match('/^[a-z_][a-z0-9_]{0,62}$/D', $product['database']) !== 1
                 || in_array($product['database'], ['postgres', 'template0', 'template1', self::SYNTH_DATABASE, $storeIdentity['database']], true)
                 || str_starts_with($product['database'], 'custom_'))) {
                 throw new RuntimeException('Shared key usage is unavailable');
             }
             $products[$product['id']] = ['id' => $product['id'], 'database' => $product['database'], 'tables' => $tables];
         }
-        if (isset($products['chevo']) && count(array_keys(array_column($products, 'database'), $products['chevo']['database'], true)) !== 1) {
+        if (isset($products['chim']) && count(array_keys(array_column($products, 'database'), $products['chim']['database'], true)) !== 1) {
             throw new RuntimeException('Shared key usage is unavailable');
         }
         return array_values($products);

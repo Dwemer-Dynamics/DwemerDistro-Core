@@ -42,15 +42,15 @@ GRANT CONNECT ON DATABASE __DATABASE__ TO __ROLE__;
 GRANT USAGE ON SCHEMA public TO __ROLE__;
 GRANT SELECT ON public.synth_key_references TO __ROLE__;
 """
-# CHEVO (CHIM Evolution) owns this view in its own migration; its database name is configured per installation, so
-# enrollment is explicit and checks the Doctrine record of CHEVO's badge migration. The view must be exactly
+# CHIM 4 owns this view in its own migration; its database name is configured per installation, so
+# enrollment is explicit and checks the Doctrine record of CHIM 4's badge migration. The view must be exactly
 # SELECT id, label, shared_key_id FROM public.core_api_badge: an unfiltered, untransformed projection, compared with the
 # server's own deparsed definition (PostgreSQL 15 qualifies the columns, 16+ does not; search_path pg_catalog makes the
 # schema explicit), so a WHERE, join, alias, expression or option is refused even if it names only those columns. No row
 # security may filter it. The metadata role may only read through the view: never api_key, no writes, no ownership.
-CHEVO_REFERENCES = 'chevo_key_references'
-CHEVO_RESERVED = frozenset(('postgres', 'template0', 'template1', SYNTH_DATABASE))
-CHEVO_PRIVILEGE_CHECK = """
+CHIM_REFERENCES = 'chim_key_references'
+CHIM_RESERVED = frozenset(('postgres', 'template0', 'template1', SYNTH_DATABASE))
+CHIM_PRIVILEGE_CHECK = """
         OR has_column_privilege('__ROLE_NAME__', badge, 'api_key', 'SELECT')
         OR has_table_privilege('__ROLE_NAME__', badge, 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
         OR has_any_column_privilege('__ROLE_NAME__', badge, 'INSERT, UPDATE, REFERENCES')
@@ -58,37 +58,37 @@ CHEVO_PRIVILEGE_CHECK = """
         OR has_any_column_privilege('__ROLE_NAME__', refs, 'INSERT, UPDATE, REFERENCES')
         OR pg_has_role('__ROLE_NAME__', (SELECT relowner FROM pg_class WHERE oid = badge), 'USAGE')
         OR pg_has_role('__ROLE_NAME__', (SELECT relowner FROM pg_class WHERE oid = refs), 'USAGE')"""
-CHEVO_REFERENCE_SQL = """SET LOCAL search_path = pg_catalog;
+CHIM_REFERENCE_SQL = """SET LOCAL search_path = pg_catalog;
 DO $check$ DECLARE
     badge oid := to_regclass('public.core_api_badge');
-    refs oid := to_regclass('public.chevo_key_references');
+    refs oid := to_regclass('public.chim_key_references');
 BEGIN
     IF to_regclass('public.doctrine_migration_versions') IS NULL
-        OR NOT EXISTS (SELECT 1 FROM public.doctrine_migration_versions WHERE version = 'Chevo\\Migrations\\Version20261027132500')
+        OR NOT EXISTS (SELECT 1 FROM public.doctrine_migration_versions WHERE version = 'Chim\\Migrations\\Version20261027132500')
         OR NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = badge AND relkind = 'r' AND NOT relrowsecurity AND NOT relforcerowsecurity)
         OR (SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'core_api_badge'
             AND ((column_name, data_type) IN (('id','integer'),('label','text'))
                 OR (column_name = 'shared_key_id' AND data_type = 'uuid' AND is_nullable = 'YES'))) <> 3
         OR NOT EXISTS (SELECT 1 FROM pg_class WHERE oid = refs AND relkind = 'v' AND reloptions IS NULL)
         OR (SELECT count(*) FROM pg_attribute WHERE attrelid = refs AND attnum > 0 AND NOT attisdropped) <> 3
-        OR (SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'chevo_key_references'
+        OR (SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'chim_key_references'
             AND (column_name, data_type) IN (('id','integer'),('label','text'),('shared_key_id','uuid'))) <> 3
         OR regexp_replace(btrim(pg_get_viewdef(refs)), '\\s+', ' ', 'g') NOT IN (
             'SELECT core_api_badge.id, core_api_badge.label, core_api_badge.shared_key_id FROM public.core_api_badge;',
             'SELECT id, label, shared_key_id FROM public.core_api_badge;')
-        OR EXISTS (SELECT 1 FROM pg_rewrite WHERE ev_class = refs AND rulename <> '_RETURN')""" + CHEVO_PRIVILEGE_CHECK + """ THEN
-        RAISE EXCEPTION 'Unsupported CHEVO key reference view';
+        OR EXISTS (SELECT 1 FROM pg_rewrite WHERE ev_class = refs AND rulename <> '_RETURN')""" + CHIM_PRIVILEGE_CHECK + """ THEN
+        RAISE EXCEPTION 'Unsupported CHIM 4 key reference view';
     END IF;
 END $check$;
 GRANT CONNECT ON DATABASE __DATABASE__ TO __ROLE__;
 GRANT USAGE ON SCHEMA public TO __ROLE__;
-GRANT SELECT ON public.chevo_key_references TO __ROLE__;
+GRANT SELECT ON public.chim_key_references TO __ROLE__;
 DO $granted$ DECLARE
     badge oid := to_regclass('public.core_api_badge');
-    refs oid := to_regclass('public.chevo_key_references');
+    refs oid := to_regclass('public.chim_key_references');
 BEGIN
-    IF NOT has_table_privilege('__ROLE_NAME__', refs, 'SELECT')""" + CHEVO_PRIVILEGE_CHECK + """ THEN
-        RAISE EXCEPTION 'Unsupported CHEVO key reference grants';
+    IF NOT has_table_privilege('__ROLE_NAME__', refs, 'SELECT')""" + CHIM_PRIVILEGE_CHECK + """ THEN
+        RAISE EXCEPTION 'Unsupported CHIM 4 key reference grants';
     END IF;
 END $granted$;
 """
@@ -205,10 +205,10 @@ def registered():
     return value['products']
 
 
-def prepare_legacy(soulkiller_only=False, chevo_database=None):
+def prepare_legacy(soulkiller_only=False, chim_database=None):
     """Install nullable references and least-privilege CAS functions, then atomically register every participating DB.
-    A chevo_database is an explicit CHEVO enrollment: only that consumer is prepared, every other entry is kept."""
-    chevo_only = chevo_database is not None
+    A chim_database is an explicit CHIM 4 enrollment: only that consumer is prepared, every other entry is kept."""
+    chim_only = chim_database is not None
     ready = run('guard-ready', {})
     if not ready['ok']:
         raise Refusal('Update CHIM 4 key management before enabling legacy references')
@@ -218,11 +218,11 @@ def prepare_legacy(soulkiller_only=False, chevo_database=None):
     role = env.get('CHIM_SHARED_DB_USER', '')
     if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,62}', role):
         raise Refusal('Shared database role is not configured')
-    if not soulkiller_only and not chevo_only:
+    if not soulkiller_only and not chim_only:
         trusted_file(LEGACY_SQL)
     entries = {p['id']: p for p in registered()}
     warnings = []
-    for product in ([] if soulkiller_only or chevo_only else products()):
+    for product in ([] if soulkiller_only or chim_only else products()):
         manifest = product['path'] / 'lib/core/shared_keys.json'
         if not manifest.is_file():
             warnings.append(product['label'] + ': update the shared-key adapter; existing keys remain unchanged')
@@ -237,13 +237,13 @@ def prepare_legacy(soulkiller_only=False, chevo_database=None):
         sql(product['database'], 'BEGIN; SET LOCAL lock_timeout=2000; SET LOCAL statement_timeout=10000;\n'
             + LEGACY_SQL.read_text().replace('__ROLE__', '"' + role + '"') + '\nCOMMIT;')
         entries[product['id']] = {'id': product['id'], 'database': product['database'], 'tables': tables}
-    if chevo_only:
-        chevo_prepared = prepare_chevo(role, env, entries, warnings, chevo_database)
+    if chim_only:
+        chim_prepared = prepare_chim(role, env, entries, warnings, chim_database)
     else:
         soulkiller_prepared = prepare_soulkiller(role, entries, warnings)
         prepare_synth(role, entries, warnings)
-        # Re-grants an enrolled CHEVO database only; enrollment itself is never implicit.
-        prepare_chevo(role, env, entries, warnings, None)
+        # Re-grants an enrolled CHIM 4 database only; enrollment itself is never implicit.
+        prepare_chim(role, env, entries, warnings, None)
     if not REGISTRY.parent.is_dir():
         REGISTRY.parent.mkdir(mode=0o755)
     for directory in (REGISTRY.parent, *REGISTRY.parent.parents):
@@ -268,8 +268,8 @@ def prepare_legacy(soulkiller_only=False, chevo_database=None):
     finally:
         with contextlib.suppress(FileNotFoundError):
             temporary.unlink()
-    if chevo_only:
-        prepared = chevo_prepared
+    if chim_only:
+        prepared = chim_prepared
     else:
         prepared = not soulkiller_only or bool(soulkiller_prepared)
     return {'ok': prepared, 'outcome': 'prepared' if prepared else 'not_prepared', 'warnings': warnings}
@@ -361,38 +361,38 @@ def prepare_synth(role, entries, warnings):
     entries['synth'] = {'id': 'synth', 'database': SYNTH_DATABASE, 'tables': [SYNTH_REFERENCES]}
 
 
-def prepare_chevo(role, env, entries, warnings, requested):
-    """Enroll the requested CHEVO database, or re-grant the enrolled one when requested is None. Never changes its schema.
+def prepare_chim(role, env, entries, warnings, requested):
+    """Enroll the requested CHIM 4 database, or re-grant the enrolled one when requested is None. Never changes its schema.
     Returns True once the metadata role reads its reference view and the entry is set; an existing entry is never dropped."""
-    prior = entries.get('chevo')
+    prior = entries.get('chim')
     database = requested if requested is not None else (prior or {}).get('database')
     if database is None:
         return False
     if not isinstance(database, str) or not re.fullmatch(r'[a-z_][a-z0-9_]{0,62}', database):
-        raise Refusal('Invalid CHEVO database')
+        raise Refusal('Invalid CHIM 4 database')
     if requested is not None:
         if prior and prior['database'] != requested:
             raise Refusal('A registered server database changed; preserve and repair its existing references first')
-        others = {entry.get('database') for name, entry in entries.items() if name != 'chevo'}
+        others = {entry.get('database') for name, entry in entries.items() if name != 'chim'}
         others.update(access_policy().DB_PRODUCTS.values())
-        if (requested in CHEVO_RESERVED or requested in others or requested.startswith('custom_')
+        if (requested in CHIM_RESERVED or requested in others or requested.startswith('custom_')
                 or requested == env.get('CHIM_SHARED_DB_NAME')):
-            raise Refusal('This database belongs to another server; enter the database CHEVO is configured to use')
+            raise Refusal('This database belongs to another server; enter the database CHIM 4 is configured to use')
     try:
         # Check existence from a maintenance database: connecting to a missing database would fail like any other error.
         if sql('template1', "SELECT 1 FROM pg_database WHERE datname = '" + database + "';") != '1':
-            raise Refusal('CHEVO database is not installed')
+            raise Refusal('CHIM 4 database is not installed')
         sql(database, 'BEGIN; SET LOCAL lock_timeout=2000; SET LOCAL statement_timeout=10000;\n'
-            + CHEVO_REFERENCE_SQL.replace('__DATABASE__', '"' + database + '"').replace('__ROLE_NAME__', role)
+            + CHIM_REFERENCE_SQL.replace('__DATABASE__', '"' + database + '"').replace('__ROLE_NAME__', role)
             .replace('__ROLE__', '"' + role + '"') + '\nCOMMIT;')
-        if not run('guard-ready', {'database': database, 'product': 'chevo'})['ok']:
-            raise Refusal('CHEVO metadata role cannot read key references')
+        if not run('guard-ready', {'database': database, 'product': 'chim'})['ok']:
+            raise Refusal('CHIM 4 metadata role cannot read key references')
     except (Refusal, subprocess.TimeoutExpired):
         # A registered database that can no longer be scanned keeps its entry, so deletion fails closed.
-        warnings.append('CHEVO key references are unavailable; existing references stay protected' if prior
-                        else 'CHEVO: update CHEVO and run its database migrations for shared-key support; existing keys remain unchanged')
+        warnings.append('CHIM 4 key references are unavailable; existing references stay protected' if prior
+                        else 'CHIM 4: update CHIM 4 and run its database migrations for shared-key support; existing keys remain unchanged')
         return False
-    entries['chevo'] = {'id': 'chevo', 'database': database, 'tables': [CHEVO_REFERENCES]}
+    entries['chim'] = {'id': 'chim', 'database': database, 'tables': [CHIM_REFERENCES]}
     return True
 
 
@@ -640,11 +640,11 @@ def run(verb, payload):
     if verb in ('prepare-legacy', 'prepare-soulkiller'):
         with migration_lock():
             return prepare_legacy(soulkiller_only=verb == 'prepare-soulkiller')
-    if verb == 'prepare-chevo':
+    if verb == 'prepare-chim':
         if not isinstance(payload, dict) or set(payload) != {'database'} or not isinstance(payload['database'], str):
-            raise Refusal('Invalid CHEVO enrollment request')
+            raise Refusal('Invalid CHIM 4 enrollment request')
         with migration_lock():
-            return prepare_legacy(chevo_database=payload['database'])
+            return prepare_legacy(chim_database=payload['database'])
     if verb not in OPERATIONS or not isinstance(payload, dict):
         raise Refusal('Unsupported operation; update the launcher')
     trusted_file(BRIDGE)

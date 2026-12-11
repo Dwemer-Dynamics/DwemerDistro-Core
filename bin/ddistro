@@ -110,14 +110,14 @@ def load_products(reserved):
 
 
 # The official servers managed by ddistro_server, in its status order.
-PRODUCTS, ALIASES, PRODUCT_LOGS, REGISTRY_ERROR = load_products(("chevo", "apache", "postgres"))
+PRODUCTS, ALIASES, PRODUCT_LOGS, REGISTRY_ERROR = load_products(("chim", "apache", "postgres"))
 
 # Allowlisted log files per target, first is the default. Nothing outside these roots is read.
-CHEVO_LOGS = ("chim.log", "service.log", "output_to_plugin.log", "output_from_llm.log", "stt.log",
+CHIM_LOGS = ("chim.log", "service.log", "output_to_plugin.log", "output_from_llm.log", "stt.log",
               "vision.log", "php-errors.log", "php-fpm.log", "apache-error.log", "apache-access.log")
-CHEVO_EXPORT_BYTES = 1024 * 1024
+CHIM_EXPORT_BYTES = 1024 * 1024
 LOG_SOURCES = {
-    "chevo": ("/var/log/chevo-diagnostics", CHEVO_LOGS),
+    "chim": ("/var/log/chim-diagnostics", CHIM_LOGS),
     **PRODUCT_LOGS,
     # Shared Apache logs, then each product's declared apache_error_log. Stobe's vhost log is listed here, not in
     # the registry, because start_env links every declared apache_error_log into that product's log folder.
@@ -912,22 +912,22 @@ def read_tail(path, lines, query=None, since=None):
     return result
 
 
-def chevo_logs(opts):
-    """Read the chevo export through the same code as Server Logs, without requiring HTTP."""
+def chim_logs(opts):
+    """Read the chim export through the same code as Server Logs, without requiring HTTP."""
     name = opts.get("log")
     correlation = opts.get("id")
-    if name is not None and name not in CHEVO_LOGS:
-        raise CliError("invalid_argument", "Unknown chevo log. Check capabilities for the fixed names.")
-    if correlation and name is not None and name not in CHEVO_LOGS[:6]:
+    if name is not None and name not in CHIM_LOGS:
+        raise CliError("invalid_argument", "Unknown chim log. Check capabilities for the fixed names.")
+    if correlation and name is not None and name not in CHIM_LOGS[:6]:
         raise CliError("invalid_argument", "This runtime log does not carry a CHIM 4 correlation ID.")
-    # A managed release uses current; an existing standalone Distro installation can use /opt/chevo.
-    script = next((path for path in ("/srv/chevo/current/bin/chevo-diagnostics.php",
-                                    "/opt/chevo/bin/chevo-diagnostics.php") if os.path.isfile(path) and not os.path.islink(path)), None)
-    data = {"target": "chevo", "log": name or ("all" if correlation else CHEVO_LOGS[0]),
+    # A managed release uses current; an existing standalone Distro installation can use /opt/chim.
+    script = next((path for path in ("/srv/chim/current/bin/chim-diagnostics.php",
+                                    "/opt/chim/bin/chim-diagnostics.php") if os.path.isfile(path) and not os.path.islink(path)), None)
+    data = {"target": "chim", "log": name or ("all" if correlation else CHIM_LOGS[0]),
             "available": False, "reason": "missing", "lines": [], "truncated": False}
     if script is None:
         return data, "CHIM 4 log export is not installed."
-    php = next((path for path in ("/opt/chevo-runtime/php-8.4.27/bin/php", "/usr/bin/php")
+    php = next((path for path in ("/opt/chim-runtime/php-8.4.27/bin/php", "/usr/bin/php")
                 if os.access(path, os.X_OK)), None)
     if php is None:
         return data, "CHIM 4 log export needs PHP."
@@ -939,8 +939,8 @@ def chevo_logs(opts):
     try:
         with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as process:
-            raw = process.stdout.read(CHEVO_EXPORT_BYTES + 1)
-            if len(raw) > CHEVO_EXPORT_BYTES:
+            raw = process.stdout.read(CHIM_EXPORT_BYTES + 1)
+            if len(raw) > CHIM_EXPORT_BYTES:
                 process.kill()
                 raise ValueError
             if process.wait(timeout=7):
@@ -949,7 +949,7 @@ def chevo_logs(opts):
         if payload["manifest"]["schema_version"] != 1 or not isinstance(payload["files"], dict):
             raise ValueError
         sources = payload["manifest"]["sources"]
-        names = [name] if name else CHEVO_LOGS if correlation else [CHEVO_LOGS[0]]
+        names = [name] if name else CHIM_LOGS if correlation else [CHIM_LOGS[0]]
         selected = [filename for filename in names if filename in payload["files"]]
         rows = []
         for filename in selected:
@@ -983,8 +983,8 @@ def chevo_logs(opts):
 
 def cmd_logs(opts, ctx):
     target = opts["target"]
-    if target == "chevo":
-        return chevo_logs(opts)
+    if target == "chim":
+        return chim_logs(opts)
     root, names = LOG_SOURCES[target]
     name = opts.get("log") or names[0]
     if name not in names:
@@ -5784,8 +5784,8 @@ def parse_command(rest, ctx):
     if not required <= len(positional) <= allowed:
         raise CliError("invalid_argument", f"Wrong number of arguments for {name}.\n" + USAGE)
     if name == "logs":
-        opts["target"] = resolve_product(positional[0], ("apache", "postgres", "chevo"))
-        if "id" in opts and (opts["target"] != "chevo" or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", opts["id"])):
+        opts["target"] = resolve_product(positional[0], ("apache", "postgres", "chim"))
+        if "id" in opts and (opts["target"] != "chim" or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", opts["id"])):
             raise CliError("invalid_argument", "--id requires an exact CHIM 4 correlation ID.")
         if "lines" in opts:
             if not re.match(r"^[0-9]{1,4}\Z", opts["lines"]) or not 1 <= int(opts["lines"]) <= MAX_LOG_LINES:

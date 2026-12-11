@@ -4,7 +4,7 @@
     {
       "id": "herika",
       "name": "CHIM (HerikaServer)",
-      "aliases": ["chim", "skyrim"],
+      "aliases": ["skyrim"],
       "root": "/var/www/html/HerikaServer",
       "database": "dwemer",
       "repository": "https://github.com/Dwemer-Dynamics/HerikaServer.git",

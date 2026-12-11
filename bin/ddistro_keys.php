@@ -212,16 +212,16 @@ try {
         }
         if (!defined('DistroSharedKeys::CAPABILITIES')
             || !in_array('saved_connector_binding', DistroSharedKeys::CAPABILITIES, true)
-            || (($request['product'] ?? null) === 'chevo' && !in_array('chevo_badge_binding', DistroSharedKeys::CAPABILITIES, true))) {
+            || (($request['product'] ?? null) === 'chim' && !in_array('chim_badge_binding', DistroSharedKeys::CAPABILITIES, true))) {
             throw new RuntimeException('Shared key bridge is not supported');
         }
-        if (isset($request['product']) && ($request['product'] !== 'chevo' || !is_string($request['database'] ?? null))) {
+        if (isset($request['product']) && ($request['product'] !== 'chim' || !is_string($request['database'] ?? null))) {
             throw new InvalidArgumentException();
         }
         if (isset($request['database'])) {
             if (!is_string($request['database'])) throw new InvalidArgumentException();
-            if (($request['product'] ?? null) === 'chevo') {
-                DistroSharedKeys::checkChevoDatabase($request['database']);
+            if (($request['product'] ?? null) === 'chim') {
+                DistroSharedKeys::checkChimDatabase($request['database']);
             } elseif ($request['database'] === 'synth') {
                 DistroSharedKeys::checkSynthDatabase();
             } else {
