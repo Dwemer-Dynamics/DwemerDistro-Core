@@ -251,9 +251,18 @@ if [ ! -x "$SERVER_MANAGER" ]; then
     SERVER_MANAGER="/home/dwemer/dwemerdistro/bin/ddistro_server"
 fi
 
+# Registry products, one line each: <id> <before-database|after-database> <root> <apache error log|-> <system service|->
+MANAGED_PRODUCTS=()
 DIALECTIC_DATABASE_READY=0
 if [ -x "$SERVER_MANAGER" ]; then
-    for managed_product in herika stobe dialectic reign; do
+    if managed_product_list=$("$SERVER_MANAGER" products) && [ -n "$managed_product_list" ]; then
+        mapfile -t MANAGED_PRODUCTS <<< "$managed_product_list"
+    else
+        echo "WARNING: The product registry could not be read; application servers were not started."
+    fi
+    for managed_product_line in "${MANAGED_PRODUCTS[@]}"; do
+        read -r managed_product startup_phase _ <<< "$managed_product_line"
+        [ "$startup_phase" = before-database ] || continue
         if "$SERVER_MANAGER" startup "$managed_product"; then
             if [ "$managed_product" = "dialectic" ]; then
                 DIALECTIC_DATABASE_READY=1
@@ -276,10 +285,12 @@ echo "Starting Apache/PHP/PGSQL Server"
 # Custom mod workers (setup.service_script), after Apache and PostgreSQL; each runs as dwemer.
 /usr/local/bin/ddistro_custom_mod start-services || echo "WARNING: A custom mod service needs attention; see /var/log/dwemerdistro-custom-mods/. Official servers are unaffected."
 
-# Start the queue worker after the database restart so it can claim dialogue jobs.
-if [ -x "$SERVER_MANAGER" ]; then
-    "$SERVER_MANAGER" startup lorkhan || echo "WARNING: LORKHAN worker failed to start; check its log."
-fi
+# Products declaring startup_after_database start their workers after the database restart so they can claim jobs.
+for managed_product_line in "${MANAGED_PRODUCTS[@]}"; do
+    read -r managed_product startup_phase _ <<< "$managed_product_line"
+    [ "$startup_phase" = after-database ] || continue
+    "$SERVER_MANAGER" startup "$managed_product" || echo "WARNING: ${managed_product^^} worker failed to start; check its log."
+done
 
 if [ -x "$SERVER_MANAGER" ]; then
     "$SERVER_MANAGER" start-services || echo "WARNING: An application service failed to start."
@@ -296,16 +307,14 @@ if [ -x /usr/local/bin/ddistro_app_services ]; then
     /usr/local/bin/ddistro_app_services start || echo "WARNING: App services need attention; see the lines above."
 fi
 
-# Create symbolic link for Apache error log if it doesn't exist
-if [ -d "/var/www/html/HerikaServer" ] && [ ! -e "/var/www/html/HerikaServer/log/apache_error.log" ]; then
-  mkdir -p /var/www/html/HerikaServer/log/
-  ln -sf /var/log/apache2/error.log /var/www/html/HerikaServer/log/apache_error.log
-fi
-
-if [ -d "/var/www/html/DialecticServer" ] && [ ! -e "/var/www/html/DialecticServer/log/apache_error.log" ]; then
-  mkdir -p /var/www/html/DialecticServer/log/
-  ln -sf /var/log/apache2/dialectic_error.log /var/www/html/DialecticServer/log/apache_error.log
-fi
+# Link each product's declared Apache error log (registry apache_error_log) if the link doesn't exist
+for managed_product_line in "${MANAGED_PRODUCTS[@]}"; do
+  read -r _ _ product_root apache_error_log _ <<< "$managed_product_line"
+  if [ "$apache_error_log" != "-" ] && [ -d "$product_root" ] && [ ! -e "$product_root/log/apache_error.log" ]; then
+    mkdir -p "$product_root/log/"
+    ln -sf "/var/log/apache2/$apache_error_log" "$product_root/log/apache_error.log"
+  fi
+done
 
 if [ -f  "/home/dwemer/minime-t5/start.sh" ]; then
 	echo -ne  "Starting Minime-T5/TXT2VEC service "
@@ -586,7 +595,10 @@ if runuser -u dwemer -- test -r /usr/local/bin/ddistro_lmstudio &&
     runuser -u dwemer -- /usr/local/bin/ddistro_lmstudio shutdown
 fi
 if [ -x /usr/local/bin/ddistro_server ]; then /usr/local/bin/ddistro_server stop-services; fi
-if [ -x /etc/init.d/lorkhanserver-worker ]; then service lorkhanserver-worker stop; fi
+for managed_product_line in "${MANAGED_PRODUCTS[@]}"; do
+    read -r _ _ _ _ system_service <<< "$managed_product_line"
+    if [ "$system_service" != "-" ] && [ -x "/etc/init.d/$system_service" ]; then service "$system_service" stop; fi
+done
 if [ -x /home/dwemer/higgs-tts/service.sh ]; then /home/dwemer/higgs-tts/service.sh stop; fi
 if [ -x /usr/local/bin/ddistro_app_services ]; then /usr/local/bin/ddistro_app_services stop >/dev/null 2>&1 || true; fi
 killall -15 -u dwemer
