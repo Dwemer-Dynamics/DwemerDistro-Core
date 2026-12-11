@@ -253,6 +253,9 @@ require_root() {
 #   requires_components   allowlisted Core installers (dotnet-sdk: install_dotnet_runtime sdk)
 #   service_data_dirs     private top-level directories owned by the app user, kept out of source permissions
 #   acl_dirs              [{"path", "label"}] app-user directories inside a service data dir with a private default ACL
+#   permission_check_dirs relative folders (nested allowed) that fix_ddistro_permissions checks and repairs
+#   runtime_writable_dirs relative folders (nested allowed) that ensure_dialectic_runtime_permissions makes
+#                         group-writable by the app user and web server
 #   vhost_proxy           {"backend": loopback http URL, "peer_header_prefix", "deny_source"} Apache reverse proxy
 # Lorkhan's root stays under /opt/dwemerdistro/sources on purpose: keep source separate, because
 # Lorkhan's allowlisted runtime deploy must not delete its checkout.
@@ -286,6 +289,8 @@ try:
     lines = []
     for product in products:
         data_dirs = declared(product, "service_data_dirs", directory_name.fullmatch)
+        for key in ("permission_check_dirs", "runtime_writable_dirs"):
+            declared(product, key, lambda value: all(directory_name.fullmatch(part) for part in value.split("/")))
         acl_dirs = product.get("acl_dirs", [])
         for entry in acl_dirs if isinstance(acl_dirs, list) else [None]:
             parts = entry["path"].split("/") if isinstance(entry, dict) and isinstance(entry.get("path"), str) else []
