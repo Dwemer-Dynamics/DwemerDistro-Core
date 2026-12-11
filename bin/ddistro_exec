@@ -147,7 +147,7 @@ def load_module(name, path):
         spec = spec_from_loader(name, SourceFileLoader(name, path))
         module = module_from_spec(spec)
         spec.loader.exec_module(module)
-    except Exception:
+    except (Exception, SystemExit):  # a module that exits while loading is unavailable, not a silent exit
         raise unsupported("policy_helper_unavailable", "%s could not be loaded." % os.path.basename(path))
     return module
 

@@ -142,6 +142,15 @@ fi
 
 print_header "UPDATING SYSTEM FILES"
 
+install -d -o root -g root -m 755 /usr/local/lib/dwemerdistro || exit 1
+# The official product registry. Installed tools read only this root-owned copy, so it goes in
+# before the new tools are copied and before anything below runs ddistro_server or the Python helpers.
+install -o root -g root -m 644 /home/dwemer/dwemerdistro/etc/dwemerdistro-products.json /usr/local/lib/dwemerdistro/products.json || exit 1
+if ! runuser -u dwemer -- python3 -c 'import json, sys; sys.exit(not isinstance(json.load(open(sys.argv[1]))["products"], list))' /usr/local/lib/dwemerdistro/products.json; then
+    print_error "Product registry is not readable by dwemer"
+    exit 1
+fi
+
 print_step "Copying scripts to /usr/local/bin"
 cp /home/dwemer/dwemerdistro/bin/* /usr/local/bin/ 2>/dev/null
 if [ $? -eq 0 ]; then
@@ -164,14 +173,6 @@ RETIRED_SCRIPTS
         done
     else
         chmod +x /usr/local/bin/* 2>/dev/null
-    fi
-    install -d -o root -g root -m 755 /usr/local/lib/dwemerdistro || exit 1
-    # The official product registry. Installed tools read only this root-owned copy, so it must
-    # be in place before anything below runs ddistro_server or the Python helpers.
-    install -o root -g root -m 644 /home/dwemer/dwemerdistro/etc/dwemerdistro-products.json /usr/local/lib/dwemerdistro/products.json || exit 1
-    if ! runuser -u dwemer -- python3 -c 'import json, sys; sys.exit(not isinstance(json.load(open(sys.argv[1]))["products"], list))' /usr/local/lib/dwemerdistro/products.json; then
-        print_error "Product registry is not readable by dwemer"
-        exit 1
     fi
     install -o root -g root -m 755 /home/dwemer/dwemerdistro/bin/ddistro_pg17_maintenance /usr/local/bin/ddistro_pg17_maintenance || exit 1
     install -o root -g root -m 755 /home/dwemer/dwemerdistro/bin/ddistro_stage_pg17 /usr/local/bin/ddistro_stage_pg17 || exit 1
