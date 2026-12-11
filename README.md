@@ -67,6 +67,7 @@ An app that the launcher installs outside the web servers (for example Mirthwood
 - In file name order, a service is skipped while `script` is not a file. `probe_args` (optional) runs quietly first and must succeed; `start_args` then runs and a failure prints a warning. `stop_args` (optional) errors are ignored.
 - Each command is the argument list `runner runner_args... script args...`, never a shell string, run as `user` (`root` or `dwemer`).
 - `runner` is `/usr/bin/python3`, `/bin/bash`, `/usr/bin/bash`, `/bin/sh`, `/usr/bin/sh`, or a root-owned executable only root can change.
+- For a `root` service, `script` must be a root-owned file that is not group- or world-writable, in folders that are all root-owned and not group- or world-writable. A link on that path (such as `current` pointing at a release folder) is followed only when root owns it, and the folders it leads to are checked too. Otherwise the file is skipped with a warning like any invalid file. A `dwemer` service runs with dwemer's own rights, so its script is not checked.
 - The folder, every folder above it and each file must be root-owned and not group- or world-writable; links are not followed; files are at most 4 KB and at most 16 are read. `id` must equal the file name and match `^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`. An invalid file is skipped with a warning and never stops startup. `ddistro_app_services list` shows each file and why it was skipped.
 - This is separate from `/etc/dwemerdistro/services.d`, which registers services for `ddistro service restart`.
 
