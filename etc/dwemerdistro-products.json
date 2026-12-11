@@ -27,7 +27,11 @@
       "branches": ["main", "dev", "unstable", "lorkhan"],
       "vhost": "lorkhanserver.conf",
       "port": 8090,
-      "service_script": ""
+      "service_script": "",
+      "deploy_script": "scripts/deploy-wsl.sh",
+      "deployed_root": "/var/www/html/LorkhanServer",
+      "system_service": "lorkhanserver-worker",
+      "uninstall_keeps_data": true
     },
     {
       "id": "stobe",

@@ -23,6 +23,9 @@ PRODUCT_SERVICE_SCRIPT=""
 PRODUCT_RUNTIME_EXECUTABLE=""
 PRODUCT_RUNTIME_VERSION_FILE=""
 PRODUCT_UNINSTALL_KEEPS_DATA=0
+PRODUCT_DEPLOY_SCRIPT=""
+PRODUCT_DEPLOYED_ROOT=""
+PRODUCT_SYSTEM_SERVICE=""
 PRODUCT_UNSTABLE=0
 PRODUCT_BACKUP=""
 # Official products come from one registry. An installed copy reads only the root-owned file;
@@ -256,6 +259,8 @@ try:
                   str(int(product["port"])), product["service_script"],
                   product.get("runtime_executable", ""), product.get("runtime_version_file", ""),
                   "1" if product.get("uninstall_keeps_data", False) is True else "0",
+                  product.get("deploy_script", ""), product.get("deployed_root", ""),
+                  product.get("system_service", ""),
                   "1" if "unstable" in product["branches"] else "0"]
         if not isinstance(product.get("uninstall_keeps_data", False), bool) \
                 or not re.fullmatch(r"[a-z][a-z0-9]*", fields[0]) or any(
@@ -282,7 +287,8 @@ select_product() {
     record="${REGISTRY_RECORDS[$PRODUCT]}"
     IFS=$'\x1f' read -r PRODUCT_ROOT PRODUCT_DATABASE PRODUCT_REPOSITORY PRODUCT_PRODUCTION_BRANCH \
         PRODUCT_DEV_BRANCH PRODUCT_VHOST PRODUCT_PORT PRODUCT_SERVICE_SCRIPT PRODUCT_RUNTIME_EXECUTABLE \
-        PRODUCT_RUNTIME_VERSION_FILE PRODUCT_UNINSTALL_KEEPS_DATA unstable <<< "$record"
+        PRODUCT_RUNTIME_VERSION_FILE PRODUCT_UNINSTALL_KEEPS_DATA PRODUCT_DEPLOY_SCRIPT PRODUCT_DEPLOYED_ROOT \
+        PRODUCT_SYSTEM_SERVICE unstable <<< "$record"
     PRODUCT_UNSTABLE="$unstable"
 }
 
@@ -476,7 +482,8 @@ database_state() {
 }
 
 repository_state() {
-    if [ "$PRODUCT" = lorkhan ] && [ ! -e "$PRODUCT_ROOT" ] && [ -e "$WEB_ROOT/LorkhanServer" ]; then
+    # A product deployed outside its source root is legacy when only the deployment exists.
+    if [ -n "$PRODUCT_DEPLOYED_ROOT" ] && [ ! -e "$PRODUCT_ROOT" ] && [ -e "$PRODUCT_DEPLOYED_ROOT" ]; then
         printf 'legacy\n'
         return
     fi
@@ -496,7 +503,7 @@ install_state() {
     repo_state="$(repository_state)"
     db_state="$(database_state)"
 
-    if [ "$PRODUCT" = lorkhan ] && [ "$repo_state" = managed ] && { [ ! -f "$WEB_ROOT/LorkhanServer/index.php" ] || [ ! -e /etc/apache2/sites-enabled/lorkhanserver.conf ]; }; then
+    if [ -n "$PRODUCT_DEPLOYED_ROOT" ] && [ "$repo_state" = managed ] && { [ ! -f "$PRODUCT_DEPLOYED_ROOT/index.php" ] || [ ! -e "/etc/apache2/sites-enabled/$PRODUCT_VHOST" ]; }; then
         printf 'needs-repair\n'
     elif [ -n "$PRODUCT_RUNTIME_EXECUTABLE" ] && [ "$repo_state" = managed ] && [ ! -x "$PRODUCT_ROOT/$PRODUCT_RUNTIME_EXECUTABLE" ]; then
         printf 'needs-repair\n'
@@ -802,10 +809,13 @@ bootstrap_dialectic() {
 
 bootstrap_database() {
     start_postgres
-    if [ "$PRODUCT" = lorkhan ]; then
-        [ "$POSTGRES_PORT" = 5432 ] || fail 'LORKHAN bootstrap currently requires PostgreSQL port 5432.'
-        LORKHAN_HTTP_PORT=8090 bash "$PRODUCT_ROOT/scripts/deploy-wsl.sh" "$PRODUCT_ROOT" \
-            || fail 'LORKHAN bootstrap/deployment failed; configuration and player data were retained. Use Repair.'
+    # A product that declares a deploy script runs it as root; the script owns the product's
+    # database, web configuration and permissions. It targets the default PostgreSQL cluster and
+    # receives the declared port as <PRODUCT>_HTTP_PORT.
+    if [ -n "$PRODUCT_DEPLOY_SCRIPT" ]; then
+        [ "$POSTGRES_PORT" = 5432 ] || fail "$PRODUCT bootstrap currently requires PostgreSQL port 5432."
+        env "${PRODUCT^^}_HTTP_PORT=$PRODUCT_PORT" bash "$PRODUCT_ROOT/$PRODUCT_DEPLOY_SCRIPT" "$PRODUCT_ROOT" \
+            || fail "$PRODUCT bootstrap/deployment failed; configuration and player data were retained. Use Repair."
         return
     fi
     local utf8_helper="/usr/local/bin/ensure_postgres_utf8"
@@ -823,7 +833,7 @@ bootstrap_database() {
 }
 
 write_vhost() {
-    [ "$PRODUCT" != lorkhan ] || return 0 # The server deploy owns its authenticated Apache configuration.
+    [ -z "$PRODUCT_DEPLOY_SCRIPT" ] || return 0 # The product's deploy script owns its Apache configuration.
     local ports_conf="/etc/apache2/ports.conf"
     local vhost_path
 
@@ -945,7 +955,7 @@ remove_vhost() {
 }
 
 apply_permissions() {
-    [ "$PRODUCT" != lorkhan ] || return 0 # Preserve the server's separate runtime/config/media permissions.
+    [ -z "$PRODUCT_DEPLOY_SCRIPT" ] || return 0 # Preserve the deploy script's runtime/config/media permissions.
     if [ "$PRODUCT" = reign ]; then
         # Source updates must not broaden access to private data or retained executables.
         find -P "$PRODUCT_ROOT" \( -path "$PRODUCT_ROOT/data" -o -path "$PRODUCT_ROOT/runtime" \) -prune -o \
@@ -1012,9 +1022,11 @@ safe_remove_product_root() {
 clone_repository() {
     local branch="$1"
     local temp_root="$WEB_ROOT/.ddistro-$PRODUCT-$$"
-    if [ "$PRODUCT" = lorkhan ]; then
-        mkdir -p /opt/dwemerdistro/sources || return 1
-        [ "$(realpath /opt/dwemerdistro/sources)" = /opt/dwemerdistro/sources ] || return 1
+    local source_parent="${PRODUCT_ROOT%/*}"
+    # A source root outside the web root needs its parent directory, which must not be redirected.
+    if [ "$source_parent" != "$WEB_ROOT" ]; then
+        mkdir -p "$source_parent" || return 1
+        [ "$(realpath "$source_parent")" = "$source_parent" ] || return 1
     fi
 
     [ ! -e "$temp_root" ] || safe_remove_temp "$temp_root"
@@ -1364,8 +1376,8 @@ repair_product() {
     case "$repo_state" in
         absent) clone_repository "$branch" || fail "Could not restore the $PRODUCT repository." ;;
         legacy)
-            if [ "$PRODUCT" = lorkhan ] && [ ! -e "$PRODUCT_ROOT" ]; then
-                clone_repository "$branch" || fail 'Could not prepare LORKHAN source; existing runtime retained.'
+            if [ -n "$PRODUCT_DEPLOYED_ROOT" ] && [ ! -e "$PRODUCT_ROOT" ]; then
+                clone_repository "$branch" || fail "Could not prepare $PRODUCT source; existing runtime retained."
             else
                 adopt_legacy_repository "$branch"
             fi ;;
@@ -1399,8 +1411,10 @@ stop_product_processes() {
     if [ -n "$PRODUCT_SERVICE_SCRIPT" ] && [ -f "$PRODUCT_ROOT/$PRODUCT_SERVICE_SCRIPT" ]; then
         run_product_service stop
     fi
+    if [ -n "$PRODUCT_SYSTEM_SERVICE" ]; then
+        service "$PRODUCT_SYSTEM_SERVICE" stop || fail "Could not stop $PRODUCT worker."
+    fi
     case "$PRODUCT" in
-        lorkhan) service lorkhanserver-worker stop || fail 'Could not stop LORKHAN worker.' ;;
         herika)
             pkill -f "$PRODUCT_ROOT/service/start.sh" >/dev/null 2>&1 || true
             pkill -f "$PRODUCT_ROOT/service/manager.php" >/dev/null 2>&1 || true
@@ -1505,10 +1519,8 @@ uninstall_product() {
     purge_dialectic_migration_backups --check
     stop_product_processes
     remove_vhost
-    if [ "$PRODUCT" = lorkhan ]; then
-        info 'LORKHAN was disabled. Source, runtime, database, credentials, voices and playthroughs were retained. Use Repair to reactivate.'
-    elif [ "$PRODUCT_UNINSTALL_KEEPS_DATA" = 1 ]; then
-        # The product declares that uninstall only deactivates it; its service script owns what stays.
+    if [ "$PRODUCT_UNINSTALL_KEEPS_DATA" = 1 ]; then
+        # The product declares that uninstall only deactivates it; a declared service script owns what stays.
         run_product_service deactivate
         info "$PRODUCT checkout, database and data were retained. Use Repair to reactivate."
     else
@@ -1536,14 +1548,16 @@ startup_product() {
         info "$key is absent or disabled; startup skipped."
         return 0
     fi
-    if [ "$PRODUCT" = lorkhan ]; then
-        if [ -f "$WEB_ROOT/LorkhanServer/index.php" ] && [ -e /etc/apache2/sites-enabled/lorkhanserver.conf ] && [ -x /etc/init.d/lorkhanserver-worker ]; then
-            service lorkhanserver-worker start 7<&- || fail 'LORKHAN worker failed to start.'
+    # A deploy-script product was prepared by its deploy; startup only starts its declared worker.
+    if [ -n "$PRODUCT_DEPLOY_SCRIPT" ]; then
+        if [ -n "$PRODUCT_SYSTEM_SERVICE" ] && [ -f "$PRODUCT_DEPLOYED_ROOT/index.php" ] \
+            && [ -e "/etc/apache2/sites-enabled/$PRODUCT_VHOST" ] && [ -x "/etc/init.d/$PRODUCT_SYSTEM_SERVICE" ]; then
+            service "$PRODUCT_SYSTEM_SERVICE" start 7<&- || fail "$PRODUCT worker failed to start."
             # The init script backgrounds the worker; verify it survives startup.
             sleep 1
-            service lorkhanserver-worker status >/dev/null 2>&1 || fail 'LORKHAN worker exited during startup.'
+            service "$PRODUCT_SYSTEM_SERVICE" status >/dev/null 2>&1 || fail "$PRODUCT worker exited during startup."
         else
-            info 'LORKHAN is absent or disabled; startup skipped.'
+            info "$key is absent or disabled; startup skipped."
         fi
         return
     fi
