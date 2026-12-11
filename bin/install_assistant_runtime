@@ -80,8 +80,10 @@ install_db_reader() {
         || die "$ACCESS_MODULE is not a root-owned file that only root can change"
 
     # Local peer login must already apply to ddreader; pg_hba.conf is never edited here.
-    local db first
-    for db in $(/usr/bin/python3 -I -B "$ACCESS_MODULE" --emit-databases); do
+    local dbs db first
+    # An unusable product registry stops here with its reason, never with an empty database list.
+    dbs="$(/usr/bin/python3 -I -B "$ACCESS_MODULE" --emit-databases)" || die "the access policy could not list the reviewed databases"
+    for db in $dbs; do
         case "$db" in *[!a-z0-9_]*|"") die "unexpected database name from the access policy" ;; esac
         first="$(reader_sql postgres "SELECT auth_method FROM pg_hba_file_rules WHERE type = 'local' AND error IS NULL
             AND database && ARRAY['all', '$db'] AND user_name && ARRAY['all', '$READER_USER']
@@ -130,7 +132,7 @@ install_db_reader() {
     done
 
     local owned prints
-    for db in $(/usr/bin/python3 -I -B "$ACCESS_MODULE" --emit-databases); do
+    for db in $dbs; do
         if [ -z "$(reader_sql postgres "SELECT 1 FROM pg_database WHERE datname = '$db'")" ]; then
             printf '>> Database %s is absent; skipped\n' "$db"
             continue

@@ -74,8 +74,9 @@ ERRORS = {
 
 # Official products come from one registry. An installed copy reads only the root-owned file;
 # a checkout run (tests, development) reads the registry beside it. An unusable registry leaves no
-# products and a reason that main reports as a normal command error.
-def load_products():
+# products and a reason that main reports as a normal command error. A product id may not reuse a fixed
+# log target, and each product's logs are its log folder and allowlisted files, first the default.
+def load_products(reserved):
     here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
     path = os.path.join(here, "..", "etc", "dwemerdistro-products.json")
     if here == "/usr/local/bin":
@@ -85,16 +86,24 @@ def load_products():
             info = os.fstat(handle.fileno())
             if here == "/usr/local/bin" and (info.st_uid != 0 or info.st_mode & 0o022):
                 raise ValueError("must be owned by root and writable only by root")
-            products = {product["id"]: {"name": product["name"], "aliases": product["aliases"],
-                                        "branches": product["branches"]} for product in json.load(handle)["products"]}
+            entries = json.load(handle)["products"]
+        products = {product["id"]: {"name": product["name"], "aliases": product["aliases"],
+                                    "branches": product["branches"]} for product in entries}
+        logs = {product["id"]: (product["logs"]["dir"], list(product["logs"]["files"])) for product in entries}
+        if len(products) != len(entries) or set(products) & set(reserved):
+            raise ValueError("a product id is listed twice or reuses a fixed log target")
+        for folder, names in logs.values():
+            if not isinstance(folder, str) or not folder.startswith("/") or not names \
+                    or not all(isinstance(name, str) and name and "/" not in name for name in names):
+                raise ValueError("each product's logs need an absolute dir and a list of plain file names")
         aliases = {alias: key for key, product in products.items() for alias in product["aliases"]}
-        return products, aliases, None
+        return products, aliases, logs, None
     except (OSError, ValueError, KeyError, TypeError) as error:
-        return {}, {}, f"The product registry {path} is unusable: {error}"
+        return {}, {}, {}, f"The product registry {path} is unusable: {error}"
 
 
 # The official servers managed by ddistro_server, in its status order.
-PRODUCTS, ALIASES, REGISTRY_ERROR = load_products()
+PRODUCTS, ALIASES, PRODUCT_LOGS, REGISTRY_ERROR = load_products(("chevo", "apache", "postgres"))
 
 # Allowlisted log files per target, first is the default. Nothing outside these roots is read.
 CHEVO_LOGS = ("chim.log", "service.log", "output_to_plugin.log", "output_from_llm.log", "stt.log",
@@ -102,17 +111,7 @@ CHEVO_LOGS = ("chim.log", "service.log", "output_to_plugin.log", "output_from_ll
 CHEVO_EXPORT_BYTES = 1024 * 1024
 LOG_SOURCES = {
     "chevo": ("/var/log/chevo-diagnostics", CHEVO_LOGS),
-    "herika": ("/var/www/html/HerikaServer/log", ["chim.log", "output_from_llm.log", "output_to_plugin.log",
-               "context_sent_to_llm.log", "debugStream.log", "minai.log", "vision.log"]),
-    "lorkhan": ("/var/log/lorkhanserver", ["lorkhan.log", "output_from_llm.log", "output_from_llm_fast.log",
-                "output_to_plugin.log", "context_sent_to_llm.log", "context_sent_to_llm_fast.log", "stt.log"]),
-    "stobe": ("/var/www/html/StobeServer/log", ["stobe.log", "stobeserver.log", "stobe_import.log",
-              "output_from_llm.log", "context_sent_to_llm.log"]),
-    "dialectic": ("/var/www/html/DialecticServer/log", ["dialectic.log", "service.log", "manager.log",
-                  "monitor.log", "output_from_llm.log", "output_from_llm_fast.log", "output_to_plugin.log",
-                  "context_sent_to_llm.log", "context_sent_to_llm_fast.log", "debugStream.log"]),
-    "reign": ("/var/www/html/ReignServer/data/logs", ["server.log", "server-log.jsonl", "llm-log.jsonl",
-              "otel-traces.ndjson"]),
+    **PRODUCT_LOGS,
     "apache": ("/var/log/apache2", ["error.log", "other_vhosts_access.log", "stobe_error.log",
                "dialectic_error.log"]),
     "postgres": ("/var/log/postgresql", ["main"]),  # newest postgresql-<version>-main.log
