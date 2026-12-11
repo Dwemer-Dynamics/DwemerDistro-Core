@@ -171,26 +171,6 @@ ensure_managed_remote() {
     return 1
 }
 
-ensure_dialectic_runtime_permissions() {
-    local helper="/usr/local/bin/ensure_dialectic_runtime_permissions"
-
-    if [ ! -x "$helper" ]; then
-        helper="/home/dwemer/dwemerdistro/bin/ensure_dialectic_runtime_permissions"
-    fi
-
-    if [ ! -x "$helper" ]; then
-        print_warning "DialecticServer permission helper is unavailable."
-        return 1
-    fi
-
-    if ! echo "$PASSWORD" | sudo -S -p '' "$helper" /var/www/html/DialecticServer; then
-        print_warning "DialecticServer runtime permission repair failed."
-        return 1
-    fi
-
-    return 0
-}
-
 # Official servers come from the registry ddistro_server reads. An installed copy reads only the
 # root-owned file; a checkout run reads the registry beside it. Products are listed in update order:
 # registry order, with update_last products at the end. Each record holds root, deploy-script flag,

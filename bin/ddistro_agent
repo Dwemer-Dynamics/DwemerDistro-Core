@@ -219,7 +219,8 @@ DDISTRO = "/usr/local/bin/ddistro"
 TOOL_NAME = "ddistro_read"
 # Official products come from one registry. An installed copy reads only the root-owned file;
 # a checkout run (tests, development) reads the registry beside it. An unusable registry leaves no
-# products, and serve refuses the session with its usual reason-coded refusal. Each row is (id, name, log files).
+# products, and serve refuses the session with its usual reason-coded refusal. Each row is
+# (id, name, log files, Apache error log name or "").
 def load_products(reserved):
     here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
     path = os.path.join(here, "..", "etc", "dwemerdistro-products.json")
@@ -230,13 +231,14 @@ def load_products(reserved):
             info = os.fstat(handle.fileno())
             if here == "/usr/local/bin" and (info.st_uid != 0 or info.st_mode & 0o022):
                 raise ValueError("must be owned by root and writable only by root")
-            rows = tuple((product["id"], product["name"], tuple(product["logs"]["files"]))
-                         for product in json.load(handle)["products"])
+            rows = tuple((product["id"], product["name"], tuple(product["logs"]["files"]),
+                          product.get("apache_error_log", "")) for product in json.load(handle)["products"])
         if len({row[0] for row in rows}) != len(rows):
             raise ValueError("a product id is listed twice")
-        for key, name, logs in rows:
+        for key, name, logs, apache_log in rows:
             if not isinstance(key, str) or key in reserved or not isinstance(name, str) or not logs \
-                    or not all(isinstance(log, str) for log in logs):
+                    or not all(isinstance(log, str) for log in logs) \
+                    or not isinstance(apache_log, str) or "/" in apache_log:
                 raise ValueError(f"invalid product entry {key!r}")
         return rows, None
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -251,10 +253,11 @@ EXPLORE_COMPONENTS = ("minime", "chimmcp", "audiocpp", "pockettts", "higgs", "ch
                       "pipertts", "parakeet", "localwhisper", "text2vec", "llamacpp", "melotts", "mimic3", "dashboard")
 REGISTRY_PRODUCTS, REGISTRY_ERROR = load_products(TOOL_LOG_SOURCES + EXPLORE_COMPONENTS)
 # The only status/logs/health/models/update_check targets; components are reached through inventory and health (all).
-TOOL_PRODUCTS = tuple(key for key, _, _ in REGISTRY_PRODUCTS)
+TOOL_PRODUCTS = tuple(key for key, _, _, _ in REGISTRY_PRODUCTS)
 # Mirrors ddistro LOG_SOURCES; ddistro validates the name again.
-TOOL_LOGS = dict({key: logs for key, _, logs in REGISTRY_PRODUCTS},
-                 apache=("error.log", "other_vhosts_access.log", "stobe_error.log", "dialectic_error.log"),
+TOOL_LOGS = dict({key: logs for key, _, logs, _ in REGISTRY_PRODUCTS},
+                 apache=tuple(dict.fromkeys(("error.log", "other_vhosts_access.log", "stobe_error.log")
+                                            + tuple(log for _, _, _, log in REGISTRY_PRODUCTS if log))),
                  postgres=("main",),
                  chevo=("chim.log", "service.log", "output_to_plugin.log", "output_from_llm.log", "stt.log",
                         "vision.log", "php-errors.log", "php-fpm.log", "apache-error.log", "apache-access.log"))
@@ -570,7 +573,7 @@ FILE_NOT_RUN_CODES = ("helper_untrusted", "helper_unavailable", "unsafe_path", "
 # OPERATION_VERBS and OPERATION_UNSUPPORTED_*; ddistro validates the target, verb and branch again.
 SERVICE_TARGETS = dict({"apache": ("restart",)}, **{key: ("install", "update") for key in TOOL_PRODUCTS})
 SERVICE_VERBS = ("restart", "install", "update")
-SERVICE_NAMES = dict({"apache": "Apache web server"}, **{key: name for key, name, _ in REGISTRY_PRODUCTS})
+SERVICE_NAMES = dict({"apache": "Apache web server"}, **{key: name for key, name, _, _ in REGISTRY_PRODUCTS})
 SERVICE_UNSUPPORTED_VERBS = {
     "start": "not a typed operation; Apache and the servers start with DwemerDistro",
     "stop": "not a typed operation; stopping a shared service affects every server",

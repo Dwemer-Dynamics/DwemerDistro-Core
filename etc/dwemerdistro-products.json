@@ -18,7 +18,8 @@
       "port": 8081,
       "background_port": 12345,
       "service_script": "",
-      "apache_error_log": "error.log"
+      "apache_error_log": "error.log",
+      "permission_check_dirs": ["log", "logs", "cache", "tmp", "uploads", "data", "data/voices", "soundcache", "conf"]
     },
     {
       "id": "lorkhan",
@@ -58,7 +59,8 @@
       "vhost": "stobe.conf",
       "port": 8083,
       "doctor_core_table": "general_settings",
-      "service_script": ""
+      "service_script": "",
+      "permission_check_dirs": ["log", "logs", "cache", "tmp", "uploads", "data", "soundcache", "conf"]
     },
     {
       "id": "dialectic",
@@ -81,7 +83,9 @@
       "service_script": "",
       "apache_error_log": "dialectic_error.log",
       "update_last": true,
-      "update_failure_separate": true
+      "update_failure_separate": true,
+      "permission_check_dirs": ["log", "logs", "cache", "tmp", "uploads", "data", "data/voices", "soundcache", "conf"],
+      "runtime_writable_dirs": ["log", "soundcache", "uploads", "data/tmp", "data/voices"]
     },
     {
       "id": "reign",

@@ -88,7 +88,9 @@ def load_products(reserved):
                 raise ValueError("must be owned by root and writable only by root")
             entries = json.load(handle)["products"]
         products = {product["id"]: {"name": product["name"], "aliases": product["aliases"],
-                                    "branches": product["branches"]} for product in entries}
+                                    "branches": product["branches"], "root": product["root"],
+                                    "database": product["database"],
+                                    "apache_error_log": product.get("apache_error_log", "")} for product in entries}
         logs = {product["id"]: (product["logs"]["dir"], list(product["logs"]["files"])) for product in entries}
         if len(products) != len(entries) or set(products) & set(reserved):
             raise ValueError("a product id is listed twice or reuses a fixed log target")
@@ -96,6 +98,11 @@ def load_products(reserved):
             if not isinstance(folder, str) or not folder.startswith("/") or not names \
                     or not all(isinstance(name, str) and name and "/" not in name for name in names):
                 raise ValueError("each product's logs need an absolute dir and a list of plain file names")
+        for product in products.values():
+            if not isinstance(product["root"], str) or not product["root"].startswith("/") \
+                    or not isinstance(product["database"], str) or not isinstance(product["apache_error_log"], str) \
+                    or "/" in product["apache_error_log"]:
+                raise ValueError("each product needs an absolute root, a database and a plain Apache error log name")
         aliases = {alias: key for key, product in products.items() for alias in product["aliases"]}
         return products, aliases, logs, None
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -112,8 +119,10 @@ CHEVO_EXPORT_BYTES = 1024 * 1024
 LOG_SOURCES = {
     "chevo": ("/var/log/chevo-diagnostics", CHEVO_LOGS),
     **PRODUCT_LOGS,
-    "apache": ("/var/log/apache2", ["error.log", "other_vhosts_access.log", "stobe_error.log",
-               "dialectic_error.log"]),
+    # Shared Apache logs, then each product's declared apache_error_log. Stobe's vhost log is listed here, not in
+    # the registry, because start_env links every declared apache_error_log into that product's log folder.
+    "apache": ("/var/log/apache2", list(dict.fromkeys(["error.log", "other_vhosts_access.log", "stobe_error.log"] + [
+        product["apache_error_log"] for product in PRODUCTS.values() if product["apache_error_log"]]))),
     "postgres": ("/var/log/postgresql", ["main"]),  # newest postgresql-<version>-main.log
 }
 POSTGRES_LOG = re.compile(r"^postgresql-([0-9]{1,3})-(main|dwemer)\.log\Z")
@@ -1582,7 +1591,7 @@ def agent_serve(args):
 MODELS_RUNUSER = "/usr/sbin/runuser"
 MODELS_PSQL = "/usr/bin/psql"
 MODELS_SOCKET = "/var/run/postgresql"
-MODELS_DATABASE = "dwemer"
+MODELS_DATABASE = PRODUCTS.get("herika", {}).get("database", "")
 # Model settings (options, preview, readback, apply, undo) always use the production socket and port: the write and
 # every read it is checked against reach the same database, whatever DDISTRO_POSTGRES_PORT says.
 MODEL_SETTINGS_PORT = "5432"
@@ -1706,7 +1715,7 @@ def models_query(product="herika"):
             web_group = grp.getgrnam("www-data").gr_gid
         except KeyError:
             return [], False, "settings_unavailable"
-        raw = health_read_small("/var/www/html/ReignServer/data/settings.json", health_owners(True),
+        raw = health_read_small(PRODUCTS["reign"]["root"] + "/data/settings.json", health_owners(True),
                                 limit=256 * 1024, writable_group=web_group)
         try:
             settings = json.loads(raw.lstrip("\ufeff")) if raw else None
@@ -2503,9 +2512,7 @@ def parse_models(rest, ctx):
 # fetches, updates, forces, discards or cleans anything and reads no file content: git reports only which tracked paths
 # differ and which untracked paths exist. Without the remote it cannot know whether an update exists or would touch
 # those paths, so a clean result is no_local_blockers, never ready or up to date.
-UPDATE_CHECK_ROOTS = {"herika": "/var/www/html/HerikaServer", "lorkhan": "/opt/dwemerdistro/sources/LorkhanServer",
-                      "stobe": "/var/www/html/StobeServer", "dialectic": "/var/www/html/DialecticServer",
-                      "reign": "/var/www/html/ReignServer"}
+UPDATE_CHECK_ROOTS = {product: spec["root"] for product, spec in PRODUCTS.items()}
 UPDATE_CHECK_GIT = "/usr/bin/git"
 UPDATE_CHECK_STATUS_TIMEOUT = 30
 UPDATE_CHECK_GIT_TIMEOUT = 20
@@ -2677,7 +2684,8 @@ INVENTORY_SCAN_LIMIT = 4096  # directory entries examined per folder before givi
 INVENTORY_MAX_MODS = 100
 INVENTORY_STRING_CHARS = 128
 # Products whose repositories load add-ons from an ext/ folder; the others have no known root.
-INVENTORY_EXTENSION_ROOTS = {"herika": "/var/www/html/HerikaServer", "dialectic": "/var/www/html/DialecticServer"}
+INVENTORY_EXTENSION_ROOTS = {product: PRODUCTS[product]["root"] for product in ("herika", "dialectic")
+                             if product in PRODUCTS}
 # The shared component catalog (identity and presence rules only; contract in ASSISTANT.md, Component catalog).
 # It is data from one fixed root-owned file: a closed set of path predicates, never a command, expression,
 # environment value, port, or log path. Missing or invalid means unavailable, never a built-in fallback list.
