@@ -171,7 +171,7 @@ The fix covers the bits on disk at the upgrade. LocalWhisper's own installer pin
 
 PostgreSQL packages (`postgresql*`, `libpq5`) are pinned to PGDG at 600; every other PGDG package is pinned at 100. PGDG Trixie builds are newer than the installed PGDG Bookworm and Debian Bookworm builds, so PG15, PG17, `postgresql-17-pgvector` and their clients are rebuilt for Trixie without a downgrade.
 
-One `full-upgrade` is solved with recommends off: every installed `php8.2-*` and `libapache2-mod-php8.2` package is replaced by its `8.4` counterpart in the same transaction, and `libicu76` is added when Reign is installed. The solution is downloaded, then refused when it:
+One `full-upgrade` is solved with recommends off: every installed `php8.2-*` and `libapache2-mod-php8.2` package is replaced by its `8.4` counterpart in the same transaction, and each installed official product adds the packages it declares as `trixie_apt_requires` in the product registry (Reign: `libicu76`). The solution is downloaded, then refused when it:
 
 - removes one of PostgreSQL, `libpq5`, Apache, `sudo`, `ca-certificates`, `git`, `python3`, `python3-venv`, `openssl`, `curl` or `debian-archive-keyring`, other than the requested PHP 8.2 packages,
 - removes a manually installed package, unless it is a Debian 13 transition shown below,

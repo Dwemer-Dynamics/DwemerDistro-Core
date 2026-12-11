@@ -28,6 +28,15 @@ PRODUCT_DEPLOYED_ROOT=""
 PRODUCT_SYSTEM_SERVICE=""
 PRODUCT_UNSTABLE=0
 PRODUCT_BACKUP=""
+# Root setup an official product declares in the registry (validated in load_product_registry).
+PRODUCT_NAME=""
+PRODUCT_APT_REQUIRES=()
+PRODUCT_COMPONENTS=()
+PRODUCT_SERVICE_DATA_DIRS=()
+PRODUCT_ACL_DIRS=()
+PRODUCT_PROXY_BACKEND=""
+PRODUCT_PROXY_PEER_HEADER=""
+PRODUCT_PROXY_DENY_SOURCE=0
 # Official products come from one registry. An installed copy reads only the root-owned file;
 # a checkout run (tests, development) reads the registry beside it.
 PRODUCTS_REGISTRY="/usr/local/lib/dwemerdistro/products.json"
@@ -235,6 +244,12 @@ require_root() {
 }
 
 # Reads every product once per command into PRODUCT_IDS (registry order) and REGISTRY_RECORDS.
+# Declared root setup is validated here, so an invalid value fails every command before any root action:
+#   apt_requires          Debian packages installed during setup
+#   requires_components   allowlisted Core installers (dotnet-sdk: install_dotnet_runtime sdk)
+#   service_data_dirs     private top-level directories owned by the app user, kept out of source permissions
+#   acl_dirs              [{"path", "label"}] app-user directories inside a service data dir with a private default ACL
+#   vhost_proxy           {"backend": loopback http URL, "peer_header_prefix", "deny_source"} Apache reverse proxy
 # Lorkhan's root stays under /opt/dwemerdistro/sources on purpose: keep source separate, because
 # Lorkhan's allowlisted runtime deploy must not delete its checkout.
 load_product_registry() {
@@ -254,9 +269,35 @@ try:
             raise ValueError("must be owned by root and writable only by root")
     with open(path, encoding="utf-8") as handle:
         products = json.load(handle)["products"]
+    package_name = re.compile(r"[a-z0-9][a-z0-9+.-]+")
+    directory_name = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
+
+    def declared(product, key, pattern):
+        values = product.get(key, [])
+        if not isinstance(values, list) or not all(isinstance(value, str) and pattern(value) for value in values):
+            raise ValueError(f"product {product.get('id')!r} has an invalid {key} value")
+        return values
+
     # Print nothing until every entry is valid, so a bad entry never leaves a partial product list.
     lines = []
     for product in products:
+        data_dirs = declared(product, "service_data_dirs", directory_name.fullmatch)
+        acl_dirs = product.get("acl_dirs", [])
+        for entry in acl_dirs if isinstance(acl_dirs, list) else [None]:
+            parts = entry["path"].split("/") if isinstance(entry, dict) and isinstance(entry.get("path"), str) else []
+            if set(entry or {}) != {"path", "label"} or len(parts) < 2 or parts[0] not in data_dirs \
+                    or not all(directory_name.fullmatch(part) for part in parts) \
+                    or not re.fullmatch(r"[A-Z][a-z]*", str(entry["label"])):
+                raise ValueError(f"product {product.get('id')!r} has an invalid acl_dirs value")
+        proxy = product.get("vhost_proxy", {})
+        if proxy != {}:
+            backend = isinstance(proxy, dict) and re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/", str(proxy.get("backend")))
+            if not backend or int(backend[1]) > 65535 or not set(proxy) <= {"backend", "peer_header_prefix", "deny_source"} \
+                    or not re.fullmatch(r"(X(-[A-Za-z0-9]+)+)?", str(proxy.get("peer_header_prefix", ""))) \
+                    or not isinstance(proxy.get("deny_source", False), bool) \
+                    or not re.fullmatch(r"[a-z][a-z0-9-]*\.conf", product["vhost"]) \
+                    or not re.fullmatch(r"(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+", product["root"]):
+                raise ValueError(f"product {product.get('id')!r} has an invalid vhost_proxy value")
         fields = [product["id"], product["root"], product["database"], product["repository"],
                   product["production_branch"], product["development_branch"], product["vhost"],
                   str(int(product["port"])), product["service_script"],
@@ -264,7 +305,13 @@ try:
                   "1" if product.get("uninstall_keeps_data", False) is True else "0",
                   product.get("deploy_script", ""), product.get("deployed_root", ""),
                   product.get("system_service", ""),
-                  "1" if "unstable" in product["branches"] else "0"]
+                  "1" if "unstable" in product["branches"] else "0",
+                  product["name"].split(" (")[0],
+                  " ".join(declared(product, "apt_requires", package_name.fullmatch)),
+                  " ".join(declared(product, "requires_components", {"dotnet-sdk"}.__contains__)),
+                  " ".join(data_dirs), " ".join(entry["path"] + "=" + entry["label"] for entry in acl_dirs),
+                  proxy.get("backend", ""), proxy.get("peer_header_prefix", ""),
+                  "1" if proxy.get("deny_source", False) else "0"]
         if not isinstance(product.get("uninstall_keeps_data", False), bool) \
                 or not re.fullmatch(r"[a-z][a-z0-9]*", fields[0]) or any(
                 not isinstance(field, str) or re.search(r"[\x00-\x1f]", field) for field in fields):
@@ -281,7 +328,7 @@ PY
 }
 
 select_product() {
-    local record unstable choices
+    local record unstable choices apt_requires components data_dirs acl_dirs
     PRODUCT="$1"
     load_product_registry
     if [ -z "$PRODUCT" ] || [ -z "${REGISTRY_RECORDS[$PRODUCT]+x}" ]; then
@@ -293,8 +340,13 @@ select_product() {
     IFS=$'\x1f' read -r PRODUCT_ROOT PRODUCT_DATABASE PRODUCT_REPOSITORY PRODUCT_PRODUCTION_BRANCH \
         PRODUCT_DEV_BRANCH PRODUCT_VHOST PRODUCT_PORT PRODUCT_SERVICE_SCRIPT PRODUCT_RUNTIME_EXECUTABLE \
         PRODUCT_RUNTIME_VERSION_FILE PRODUCT_UNINSTALL_KEEPS_DATA PRODUCT_DEPLOY_SCRIPT PRODUCT_DEPLOYED_ROOT \
-        PRODUCT_SYSTEM_SERVICE unstable <<< "$record"
+        PRODUCT_SYSTEM_SERVICE unstable PRODUCT_NAME apt_requires components data_dirs acl_dirs \
+        PRODUCT_PROXY_BACKEND PRODUCT_PROXY_PEER_HEADER PRODUCT_PROXY_DENY_SOURCE <<< "$record"
     PRODUCT_UNSTABLE="$unstable"
+    read -r -a PRODUCT_APT_REQUIRES <<< "$apt_requires"
+    read -r -a PRODUCT_COMPONENTS <<< "$components"
+    read -r -a PRODUCT_SERVICE_DATA_DIRS <<< "$data_dirs"
+    read -r -a PRODUCT_ACL_DIRS <<< "$acl_dirs"
 }
 
 # Retarget only recognized legacy HerikaServer origins after proving the new
@@ -842,44 +894,54 @@ write_vhost() {
     [ -z "$PRODUCT_DEPLOY_SCRIPT" ] || return 0 # The product's deploy script owns its Apache configuration.
     local ports_conf="/etc/apache2/ports.conf"
     local vhost_path
+    local peer_headers=""
 
-    case "$PRODUCT" in
-        reign)
-            (
-                set -e
-                a2enmod proxy proxy_http headers >/dev/null
-                if ! grep -Eq '^[[:space:]]*Listen[[:space:]]+([^:[:space:]]+:)?8089([[:space:]]|$)' /etc/apache2/ports.conf; then
-                    printf 'Listen 0.0.0.0:8089\n' >> /etc/apache2/ports.conf
-                fi
-                cat > /etc/apache2/conf-available/reign-source.conf <<'EOF'
-# Reign is a compiled application; never serve its source through another site's document root.
-<Directory /var/www/html/ReignServer>
+    # A declared vhost_proxy (registry) puts the product's service behind Apache on its port.
+    if [ -n "$PRODUCT_PROXY_BACKEND" ]; then
+        if [ -n "$PRODUCT_PROXY_PEER_HEADER" ]; then
+            printf -v peer_headers '%s\n' \
+                "    # $PRODUCT_NAME's ingress refuses proxied requests without these; always overwritten, so a client cannot supply its own." \
+                '    ProxyAddHeaders On' \
+                "    RequestHeader set $PRODUCT_PROXY_PEER_HEADER-Peer \"expr=%{REMOTE_ADDR}\"" \
+                "    RequestHeader set $PRODUCT_PROXY_PEER_HEADER-Host \"expr=%{HTTP_HOST}\""
+        fi
+        (
+            set -e
+            a2enmod proxy proxy_http headers >/dev/null
+            if ! grep -Eq "^[[:space:]]*Listen[[:space:]]+([^:[:space:]]+:)?$PRODUCT_PORT([[:space:]]|\$)" "$ports_conf"; then
+                printf 'Listen 0.0.0.0:%s\n' "$PRODUCT_PORT" >> "$ports_conf"
+            fi
+            if [ "$PRODUCT_PROXY_DENY_SOURCE" = 1 ]; then
+                cat > "/etc/apache2/conf-available/$PRODUCT-source.conf" <<EOF
+# $PRODUCT_NAME is a compiled application; never serve its source through another site's document root.
+<Directory $PRODUCT_ROOT>
     Require all denied
 </Directory>
 EOF
-                cat > /etc/apache2/sites-available/reign.conf <<'EOF'
-<VirtualHost *:8089>
+            fi
+            cat > "/etc/apache2/sites-available/$PRODUCT_VHOST" <<EOF
+<VirtualHost *:$PRODUCT_PORT>
     ProxyRequests Off
-    # Reign's HTTP listener reads bodies directly; Apache must acknowledge Expect first.
+    # $PRODUCT_NAME's HTTP listener reads bodies directly; Apache must acknowledge Expect first.
     Proxy100Continue Off
-    # Reign's ingress refuses proxied requests without these; always overwritten, so a client cannot supply its own.
-    ProxyAddHeaders On
-    RequestHeader set X-Reign-Peer "expr=%{REMOTE_ADDR}"
-    RequestHeader set X-Reign-Host "expr=%{HTTP_HOST}"
-    ProxyPass / http://127.0.0.1:5101/ timeout=300
-    ProxyPassReverse / http://127.0.0.1:5101/
-    ErrorLog ${APACHE_LOG_DIR}/reign_error.log
-    CustomLog ${APACHE_LOG_DIR}/reign_access.log combined
+${peer_headers}    ProxyPass / $PRODUCT_PROXY_BACKEND timeout=300
+    ProxyPassReverse / $PRODUCT_PROXY_BACKEND
+    ErrorLog \${APACHE_LOG_DIR}/${PRODUCT}_error.log
+    CustomLog \${APACHE_LOG_DIR}/${PRODUCT}_access.log combined
 </VirtualHost>
 EOF
-                a2enconf reign-source >/dev/null
-                a2ensite reign >/dev/null
-                apache2ctl configtest
-                if pgrep -x apache2 >/dev/null; then service apache2 reload; fi
-            )
-            [ "$?" -eq 0 ] || fail 'Reign web configuration failed.'
-            return 0
-            ;;
+            if [ "$PRODUCT_PROXY_DENY_SOURCE" = 1 ]; then
+                a2enconf "$PRODUCT-source" >/dev/null
+            fi
+            a2ensite "${PRODUCT_VHOST%.conf}" >/dev/null
+            apache2ctl configtest
+            if pgrep -x apache2 >/dev/null; then service apache2 reload; fi
+        )
+        [ "$?" -eq 0 ] || fail "$PRODUCT_NAME web configuration failed."
+        return 0
+    fi
+
+    case "$PRODUCT" in
         stobe)
             vhost_path="/etc/apache2/sites-available/stobe.conf"
             if ! grep -Eq '^[[:space:]]*Listen[[:space:]]+([^:[:space:]]+:)?8083([[:space:]]|$)' "$ports_conf"; then
@@ -962,11 +1024,16 @@ remove_vhost() {
 
 apply_permissions() {
     [ -z "$PRODUCT_DEPLOY_SCRIPT" ] || return 0 # Preserve the deploy script's runtime/config/media permissions.
-    if [ "$PRODUCT" = reign ]; then
+    if [ "${#PRODUCT_SERVICE_DATA_DIRS[@]}" -gt 0 ]; then
         # Source updates must not broaden access to private data or retained executables.
-        find -P "$PRODUCT_ROOT" \( -path "$PRODUCT_ROOT/data" -o -path "$PRODUCT_ROOT/runtime" \) -prune -o \
+        local directory
+        local -a private=()
+        for directory in "${PRODUCT_SERVICE_DATA_DIRS[@]}"; do
+            private+=(-o -path "$PRODUCT_ROOT/$directory")
+        done
+        find -P "$PRODUCT_ROOT" \( "${private[@]:1}" \) -prune -o \
             -exec chown -h "$APP_USER:$WEB_GROUP" {} +
-        find -P "$PRODUCT_ROOT" \( -path "$PRODUCT_ROOT/data" -o -path "$PRODUCT_ROOT/runtime" \) -prune -o \
+        find -P "$PRODUCT_ROOT" \( "${private[@]:1}" \) -prune -o \
             -type d -exec chmod ug+rwx,g+s,o-rwx {} + -o -type f -exec chmod ug+rw,o-rwx {} +
         return
     fi
@@ -1420,22 +1487,38 @@ run_product_service() {
 }
 
 setup_product_service() {
-    if [ "$PRODUCT" = reign ] && [ -n "$PRODUCT_SERVICE_SCRIPT" ]; then
-        apt-get update -qq && apt-get install -y --no-install-recommends python3-venv acl libgssapi-krb5-2 ca-certificates curl || fail "Could not prepare Reign system packages."
-        [ ! -L "$PRODUCT_ROOT" ] && [ ! -L "$PRODUCT_ROOT/data" ] && [ ! -L "$PRODUCT_ROOT/runtime" ] || fail "Redirected service directories are unsupported."
-        for directory in "$PRODUCT_ROOT/data" "$PRODUCT_ROOT/runtime"; do
-            install -d -m 700 -o "$APP_USER" -g "$APP_USER" "$directory" || fail "Service directory setup failed."
-            # Earlier installs created runtime files as root. Repair only entries that need it.
-            if [ -n "$(find -P "$directory" -xdev -type f -links +1 ! -user "$APP_USER" -print -quit)" ]; then
-                fail "Service ownership repair refused a hard-linked file."
-            fi
-            find -P "$directory" -xdev ! -user "$APP_USER" -exec chown -h "$APP_USER:$APP_USER" {} + || fail "Service ownership repair failed."
-        done
-        [ ! -L "$PRODUCT_ROOT/data/campaigns" ] || fail "Redirected campaign directory."
-        runuser -u "$APP_USER" -- mkdir -p "$PRODUCT_ROOT/data/campaigns" || fail "Campaign directory setup failed."
-        runuser -u "$APP_USER" -- find -P "$PRODUCT_ROOT/data/campaigns" -xdev -type d -exec setfacl -m d:u::rwx,d:u:dwemer:rwx,d:g::---,d:o::--- {} + || fail "Campaign ACL repair failed."
-        /usr/local/bin/install_dotnet_runtime sdk || fail "Could not prepare the .NET SDK."
+    # Root setup comes only from the product's registry declarations (validated when the registry loads).
+    local directory entry label path component
+    if [ "${#PRODUCT_APT_REQUIRES[@]}" -gt 0 ]; then
+        apt-get update -qq && apt-get install -y --no-install-recommends "${PRODUCT_APT_REQUIRES[@]}" || fail "Could not prepare $PRODUCT_NAME system packages."
     fi
+    if [ "${#PRODUCT_SERVICE_DATA_DIRS[@]}" -gt 0 ]; then
+        for path in "$PRODUCT_ROOT" "${PRODUCT_SERVICE_DATA_DIRS[@]/#/$PRODUCT_ROOT/}"; do
+            [ ! -L "$path" ] || fail "Redirected service directories are unsupported."
+        done
+    fi
+    for directory in "${PRODUCT_SERVICE_DATA_DIRS[@]/#/$PRODUCT_ROOT/}"; do
+        install -d -m 700 -o "$APP_USER" -g "$APP_USER" "$directory" || fail "Service directory setup failed."
+        # Earlier installs created runtime files as root. Repair only entries that need it.
+        if [ -n "$(find -P "$directory" -xdev -type f -links +1 ! -user "$APP_USER" -print -quit)" ]; then
+            fail "Service ownership repair refused a hard-linked file."
+        fi
+        find -P "$directory" -xdev ! -user "$APP_USER" -exec chown -h "$APP_USER:$APP_USER" {} + || fail "Service ownership repair failed."
+    done
+    # Each ACL directory lies inside a service data directory; the app user creates it and sets a private default ACL.
+    for entry in "${PRODUCT_ACL_DIRS[@]}"; do
+        path="$PRODUCT_ROOT/${entry%%=*}"
+        label="${entry#*=}"
+        [ ! -L "$path" ] || fail "Redirected ${label,,} directory."
+        runuser -u "$APP_USER" -- mkdir -p "$path" || fail "$label directory setup failed."
+        runuser -u "$APP_USER" -- find -P "$path" -xdev -type d -exec setfacl -m "d:u::rwx,d:u:$APP_USER:rwx,d:g::---,d:o::---" {} + || fail "$label ACL repair failed."
+    done
+    for component in "${PRODUCT_COMPONENTS[@]}"; do
+        case "$component" in
+            dotnet-sdk) /usr/local/bin/install_dotnet_runtime sdk || fail "Could not prepare the .NET SDK." ;;
+            *) fail "Unknown required component '$component'." ;;
+        esac
+    done
     global_keys_enroll || true
     run_product_service setup
 }

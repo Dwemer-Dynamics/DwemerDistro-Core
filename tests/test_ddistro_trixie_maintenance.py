@@ -639,7 +639,7 @@ class Plan(unittest.TestCase):
         self.assertEqual(m.obsolete_packages(policy), ["libicu72"])
 
     def test_php_counterparts_are_requested_in_the_same_transaction(self):
-        with patch.object(m, "REIGN", Path(tempfile.gettempdir())):
+        with patch.object(m, "product_trixie_packages", return_value=["libicu76"]):
             args = m.requested_changes({"php8.2-cli": "php8.4-cli", "libapache2-mod-php8.2": "libapache2-mod-php8.4"}, {})
         self.assertEqual(args, ["libapache2-mod-php8.4", "php8.4-cli", "libicu76", "libapache2-mod-php8.2-", "php8.2-cli-"])
 
@@ -731,11 +731,14 @@ class NvidiaModule(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         base = Path(temp.name)
         paths = {"KERNEL_RELEASE": base / "osrelease", "WSL_LIB": base / "wsl" / "lib", "DKMS_CONF": base / "etc" / "dkms",
-                 "APT_DIR": base / "apt", "REIGN": base / "reign"}
+                 "APT_DIR": base / "apt"}
         for key, value in paths.items():
             patcher = patch.object(m, key, value)
             patcher.start()
             self.addCleanup(patcher.stop)
+        patcher = patch.object(m, "product_trixie_packages", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
         m.KERNEL_RELEASE.write_text(WSL_RELEASE + "\n")
         m.WSL_LIB.mkdir(parents=True)
         m.DKMS_CONF.mkdir(parents=True)
@@ -868,11 +871,10 @@ class NvidiaModule(unittest.TestCase):
         self.assertEqual((result["plan"]["remove"], result["dkms_override"]), ({}, OVERRIDE))
         self.assertEqual(list(m.DKMS_CONF.iterdir()), [])
         # An installed Reign server requests libicu76 and still gets the same override.
-        m.REIGN.mkdir()
-        result, calls = self.rehearse(manual={"nvidia-kernel-dkms", "libcuda1", "nvidia-smi", "dkms"})
+        with patch.object(m, "product_trixie_packages", return_value=["libicu76"]):
+            result, calls = self.rehearse(manual={"nvidia-kernel-dkms", "libcuda1", "nvidia-smi", "dkms"})
         self.assertEqual((result["problems"], result["args"], calls), ([], ["libicu76"], [["libicu76"]]))
         self.assertEqual(result["dkms_override"], OVERRIDE)
-        m.REIGN.rmdir()
         # A user's override that DKMS would read last defers before the recovery copy.
         later = m.dkms_later_overrides(**OVERRIDE)[0]
         later.write_text('BUILD_EXCLUSIVE_KERNEL=".*"\n')
