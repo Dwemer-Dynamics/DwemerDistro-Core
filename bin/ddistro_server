@@ -307,6 +307,12 @@ try:
                     or not re.fullmatch(r"[a-z][a-z0-9-]*\.conf", product["vhost"]) \
                     or not re.fullmatch(r"(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+", product["root"]):
                 raise ValueError(f"product {product.get('id')!r} has an invalid vhost_proxy value")
+        # ddistro_doctor reads these; rejecting them here too keeps a bad entry failing closed.
+        background_port = product.get("background_port", 1)
+        if type(background_port) is not int or not 0 < background_port < 65536 \
+                or not re.fullmatch(r"(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+", str(product.get("health_path", "/x"))) \
+                or not re.fullmatch(r"[a-z_][a-z0-9_]*", str(product.get("doctor_core_table", "x"))):
+            raise ValueError(f"product {product.get('id')!r} has an invalid doctor value")
         fields = [product["id"], product["root"], product["database"], product["repository"],
                   product["production_branch"], product["development_branch"], product["vhost"],
                   str(int(product["port"])), product["service_script"],
