@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Start and stop root-declared app services with the distro.
+
+Each service is one /etc/dwemerdistro/app-services.d/<id>.json written by root (the launcher
+or update.sh), for example:
+
+  {"schema_version": 1, "id": "example-app", "name": "Example App", "user": "root",
+   "runner": "/usr/bin/python3", "runner_args": ["-I", "-B"], "script": "/opt/example-app/runtime.py",
+   "probe_args": ["capabilities"], "start_args": ["web", "start"], "stop_args": ["web", "stop"]}
+
+start_env runs `start` after the application servers and `stop` at shutdown. For each valid
+descriptor, in file name order: skip it when script is not a file; run probe_args (when given)
+quietly and skip it when the probe fails; then run start_args, or stop_args (errors ignored).
+Every command is the argv [runner, *runner_args, script, *args], never a shell string, run as
+`user` (root, or dwemer through runuser). An invalid descriptor is skipped with a warning; it
+never stops the others or the distro.
+
+Trust: the folder and every folder above it, and each file, must be owned by root and not
+group- or world-writable; no link is followed; a file is at most 4 KB and at most 16 are read.
+"""
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+
+SERVICE_DIR = "/etc/dwemerdistro/app-services.d"
+MAX_SERVICES = 16
+MAX_BYTES = 4096
+SERVICE_ID = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\Z")
+INTERPRETERS = {"/usr/bin/python3", "/bin/bash", "/usr/bin/bash", "/bin/sh", "/usr/bin/sh"}
+USERS = {"root": [], "dwemer": ["/usr/sbin/runuser", "-u", "dwemer", "--"]}
+KEYS = {"schema_version", "id", "name", "user", "runner", "runner_args", "script",
+        "probe_args", "start_args", "stop_args"}
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+FILE_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY | os.O_CLOEXEC
+
+
+def warn(text):
+    print("WARNING: " + text, flush=True)
+
+
+def trusted(info):
+    return info.st_uid == 0 and not info.st_mode & 0o022
+
+
+def open_service_dir(path):
+    """An fd for the folder, walked from / one name at a time; None when it is absent; raises when unsafe."""
+    fd = os.open("/", DIR_FLAGS)
+    try:
+        for part in [p for p in path.split("/") if p]:
+            if not trusted(os.fstat(fd)):
+                raise PermissionError("a parent folder is not root-owned or is writable by others")
+            try:
+                next_fd = os.open(part, DIR_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                os.close(fd)
+                return None
+            os.close(fd)
+            fd = next_fd
+        if not trusted(os.fstat(fd)):
+            raise PermissionError("it is not root-owned or is writable by others")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def argv_list(spec, key, required=False):
+    value = spec.get(key, None if required else [])
+    if (not isinstance(value, list) or len(value) > 32 or (required and not value)
+            or not all(isinstance(arg, str) and arg and len(arg) <= 256 and "\0" not in arg for arg in value)):
+        raise ValueError(key + " must be a list of up to 32 non-empty strings" + (" (at least one)" if required else ""))
+    return value
+
+
+def absolute_path(spec, key):
+    value = spec.get(key)
+    if not isinstance(value, str) or not value.startswith("/") or "\0" in value or os.path.normpath(value) != value:
+        raise ValueError(key + " must be a plain absolute path")
+    return value
+
+
+def parse(service_id, data):
+    """The validated descriptor; raises ValueError naming the first problem."""
+    spec = json.loads(data)
+    if not isinstance(spec, dict):
+        raise ValueError("not a JSON object")
+    if set(spec) - KEYS:
+        raise ValueError("unknown field " + sorted(set(spec) - KEYS)[0])
+    if type(spec.get("schema_version")) is not int or spec["schema_version"] != 1:
+        raise ValueError("schema_version must be 1")
+    if spec.get("id") != service_id:
+        raise ValueError("id must match the file name")
+    name = spec.get("name")
+    if not isinstance(name, str) or not 0 < len(name) <= 80 or not name.isprintable():
+        raise ValueError("name must be 1-80 printable characters")
+    if spec.get("user") not in USERS:
+        raise ValueError("user must be root or dwemer")
+    runner = absolute_path(spec, "runner")
+    if runner not in INTERPRETERS:
+        info = os.stat(runner)
+        if not stat.S_ISREG(info.st_mode) or not trusted(info) or not info.st_mode & 0o100:
+            raise ValueError("runner must be an allowed interpreter or a root-owned executable only root can change")
+    spec["runner_args"] = argv_list(spec, "runner_args")
+    absolute_path(spec, "script")
+    spec["probe_args"] = argv_list(spec, "probe_args")
+    argv_list(spec, "start_args", required=True)
+    spec["stop_args"] = argv_list(spec, "stop_args")
+    return spec
+
+
+def load(path):
+    """[(file, spec or None, problem)] for every <id>.json in the folder, in name order."""
+    dir_fd = open_service_dir(path)
+    if dir_fd is None:
+        return []
+    results = []
+    try:
+        for entry in sorted(name for name in os.listdir(dir_fd) if name.endswith(".json")):
+            if len(results) >= MAX_SERVICES:
+                results.append((entry, None, "more than %d descriptors" % MAX_SERVICES))
+                continue
+            service_id = entry[:-5]
+            fd = None
+            try:
+                if not SERVICE_ID.match(service_id):
+                    raise ValueError("the file name is not a valid id")
+                fd = os.open(entry, FILE_FLAGS, dir_fd=dir_fd)
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_BYTES:
+                    raise ValueError("not a plain file of at most %d bytes" % MAX_BYTES)
+                if not trusted(info):
+                    raise ValueError("not root-owned or writable by others")
+                results.append((entry, parse(service_id, os.read(fd, MAX_BYTES + 1)), None))
+            except (OSError, ValueError, RecursionError) as error:
+                results.append((entry, None, str(error) or type(error).__name__))
+            finally:
+                if fd is not None:
+                    os.close(fd)
+    finally:
+        os.close(dir_fd)
+    return results
+
+
+def run(spec, args, quiet):
+    argv = USERS[spec["user"]] + [spec["runner"], *spec["runner_args"], spec["script"], *args]
+    output = subprocess.DEVNULL if quiet else None
+    try:
+        return subprocess.run(argv, stdout=output, stderr=output).returncode == 0
+    except OSError:
+        return False
+
+
+def main(args):
+    path = SERVICE_DIR
+    # Only a checkout run (tests, development) may read another folder; the installed copy never does.
+    if len(args) == 3 and args[1] == "--dir":
+        if os.path.realpath(os.path.dirname(os.path.abspath(__file__))) == "/usr/local/bin":
+            raise SystemExit("--dir is only accepted from a checkout.")
+        args, path = args[:1], args[2]
+    if len(args) != 1 or args[0] not in ("start", "stop", "list"):
+        raise SystemExit("Usage: ddistro_app_services start|stop|list")
+    if args[0] != "list" and os.geteuid() != 0:
+        raise SystemExit("Run ddistro_app_services start or stop as root.")
+    try:
+        services = load(path)
+    except OSError as error:
+        warn("App services in %s were not read: %s" % (path, error))
+        return 1
+    for entry, spec, problem in services:
+        if args[0] == "list":
+            print("%s\t%s" % (entry, "ok\t" + spec["name"] if spec else "skipped\t" + problem))
+        elif spec is None:
+            if args[0] == "start":
+                warn("App service %s was skipped: %s." % (entry, problem))
+        elif not os.path.isfile(spec["script"]):
+            continue
+        elif args[0] == "stop":
+            if spec["stop_args"]:
+                run(spec, spec["stop_args"], quiet=True)
+        elif not spec["probe_args"] or run(spec, spec["probe_args"], quiet=True):
+            if not run(spec, spec["start_args"], quiet=False):
+                warn("The %s app service did not start." % spec["name"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
