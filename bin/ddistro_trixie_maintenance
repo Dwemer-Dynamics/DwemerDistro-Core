@@ -77,7 +77,9 @@ FRESH_IMAGE = Path("/var/lib/dwemerdistro/fresh-image")
 RETAINED_TEMPLATE = re.compile(r"^ddistro_template1_before_utf8_[0-9]{14}$")
 UTF8_PENDING = Path("/var/lib/dwemerdistro/postgres-template-5432.pending")
 RETAINED_MAX_BYTES = 64 * 1024 ** 2
-REIGN = Path("/var/www/html/ReignServer/runtime/current")
+# Official products declare the Debian 13 packages they need (trixie_apt_requires) in the registry.
+PRODUCTS_REGISTRY = Path("/usr/local/lib/dwemerdistro/products.json")
+DEBIAN_PACKAGE = re.compile(r"[a-z0-9][a-z0-9+.-]+")
 PHP_SECURITY = "/usr/local/bin/ensure_php_security"
 
 SOURCE, TARGET = "bookworm", "trixie"
@@ -2036,11 +2038,39 @@ def apt_update():
         raise ValueError("Refreshing the signed Trixie package lists failed; retry when the network is available")
 
 
+def product_trixie_packages():
+    """Debian 13 packages declared (trixie_apt_requires) by installed official products, in registry order.
+    A product is installed when its runtime directory exists, or its root when it declares no runtime.
+    An installed copy reads only the root-owned registry; a checkout run reads the one beside it."""
+    here = Path(__file__).resolve().parent
+    installed = str(here) == "/usr/local/bin"
+    path = PRODUCTS_REGISTRY if installed else here.parent / "etc" / "dwemerdistro-products.json"
+    try:
+        with open(path, encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if installed and (info.st_uid != 0 or info.st_mode & 0o022):
+                raise ValueError("must be owned by root and writable only by root")
+            products = json.load(handle)["products"]
+        names = []
+        for product in products:
+            wanted = product.get("trixie_apt_requires", [])
+            runtime = product.get("runtime_executable", "")
+            if not isinstance(wanted, list) or not all(isinstance(name, str) and DEBIAN_PACKAGE.fullmatch(name) for name in wanted) \
+                    or not isinstance(product["root"], str) or not product["root"].startswith("/") \
+                    or not isinstance(runtime, str) or runtime.startswith("/") or ".." in runtime.split("/"):
+                raise ValueError(f"product {product.get('id')!r} has an invalid trixie_apt_requires entry")
+            if wanted and (Path(product["root"]) / os.path.dirname(runtime)).exists():
+                names += [name for name in wanted if name not in names]
+        return names
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"the product registry {path} is unusable: {error}")
+
+
 def requested_changes(php_map, packages):
-    """Package arguments for one full-upgrade: PHP 8.4 counterparts in, PHP 8.2 packages out."""
+    """Package arguments for one full-upgrade: PHP 8.4 counterparts in, PHP 8.2 packages out, plus
+    the packages installed products declare."""
     args = sorted(php_map.values())
-    if REIGN.exists() and "libicu76" not in packages:
-        args.append("libicu76")
+    args += [name for name in product_trixie_packages() if name not in packages and name not in args]
     args += sorted(f"{name}-" for name in php_map)
     return args
 

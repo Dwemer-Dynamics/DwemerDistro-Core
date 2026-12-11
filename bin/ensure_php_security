@@ -52,8 +52,14 @@ POLICY_MARKER='# ensure_php_security: maintainer scripts must not start or stop 
 POLICY_BACKUP="$POLICY_RC.ensure-php-security-saved"
 CONFIG_ROOTS=("$PHP_CONFIG_ROOT" /etc/apache2)
 APACHE_SERVER_ROOT=/etc/apache2
-# Restarted only when already running; the LORKHAN worker is optional.
-MANAGED_SERVICES=(apache2 "$FPM_PACKAGE" lorkhanserver-worker)
+# Restarted only when already running. Official products add their optional system_service from the
+# registry (load_product_services). An installed copy reads only the root-owned registry; a checkout
+# run reads the one beside it.
+MANAGED_SERVICES=(apache2 "$FPM_PACKAGE")
+PRODUCTS_REGISTRY=/usr/local/lib/dwemerdistro/products.json
+if [ "$(cd "$(dirname "$0")" && pwd -P)" != /usr/local/bin ]; then
+    PRODUCTS_REGISTRY="$(cd "$(dirname "$0")/.." && pwd -P)/etc/dwemerdistro-products.json"
+fi
 APACHE_PID_FILE=/run/apache2/apache2.pid
 FPM_PID_FILE="/run/php/php$PHP_BRANCH-fpm.pid"
 # Optional CHIM4: each component runs under a supervisor that leads its own process group and
@@ -127,6 +133,38 @@ cleanup() {
         fi
     fi
     exit "$status"
+}
+
+load_product_services() {
+    local services
+    services="$(python3 -I - "$PRODUCTS_REGISTRY" <<'PY'
+import json, os, re, sys
+
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if path.startswith("/usr/local/lib/") and (info.st_uid != 0 or info.st_mode & 0o022):
+            raise ValueError("must be owned by root and writable only by root")
+        products = json.load(handle)["products"]
+    services = []
+    for product in products:
+        service = product.get("system_service", "")
+        if not isinstance(service, str) or service and not re.fullmatch(r"[a-z][a-z0-9-]*", service):
+            raise ValueError(f"product {product.get('id')!r} has an invalid system_service value")
+        if service:
+            services.append(service)
+    print(" ".join(services))
+except (OSError, ValueError, KeyError, TypeError) as error:
+    sys.exit(f"The product registry {path} is unusable: {error}")
+PY
+)" || fail "Could not read the product system services."
+    local service_name
+    local -a declared=()
+    read -r -a declared <<< "$services"
+    for service_name in "${declared[@]}"; do
+        [[ " ${MANAGED_SERVICES[*]} " == *" $service_name "* ]] || MANAGED_SERVICES+=("$service_name")
+    done
 }
 
 version_ge() {
@@ -850,6 +888,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+load_product_services
 check_base
 
 if [ "$MODE" = check ]; then
