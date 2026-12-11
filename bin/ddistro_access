@@ -9,8 +9,9 @@ database names and the ddreader grant scripts built from the constants below for
 db commands run as postgres, once per request, when CHIM's playthrough save/load has removed ddreader's
 grants or managed view (see refresh_grants).
 
-Nothing here takes a root path, SQL text, or a command from the caller: roots, databases, tables and
-columns come only from the tables in this file. The component catalog cannot add or widen a root.
+Nothing here takes a root path, SQL text, or a command from the caller: component roots, deny rules, tables and
+columns come only from the tables in this file, and product roots and databases only from the root-owned product
+registry. The component catalog cannot add or widen a root.
 """
 import configparser
 import datetime
@@ -39,17 +40,36 @@ PHP_PRODUCT_DENY = re.compile(r"^(conf/conf\.php|conf/conf_(?!loader\.php\Z|sche
                               r"|data/CurrentModel_.*|data/pictures/.*)\Z")
 PHP_CONFIG = (("conf/conf.php", "php_assign"),)
 
+# Official products come from one registry. An installed copy reads only the root-owned file; a checkout run
+# (tests, development) reads the registry beside it. An unusable registry leaves no product rows, and the
+# product lookups below report its reason instead of an unknown id. Each row is (id, root, database, assistant_php).
+def load_products(reserved):
+    here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(here, "..", "etc", "dwemerdistro-products.json")
+    if here == "/usr/local/bin":
+        path = "/usr/local/lib/dwemerdistro/products.json"
+    try:
+        with open(path, encoding="utf-8") as handle:
+            info = os.fstat(handle.fileno())
+            if here == "/usr/local/bin" and (info.st_uid != 0 or info.st_mode & 0o022):
+                raise ValueError("must be owned by root and writable only by root")
+            rows = tuple((product["id"], product["root"], product["database"], product["assistant_php"])
+                         for product in json.load(handle)["products"])
+        if len({row[0] for row in rows}) != len(rows):
+            raise ValueError("a product id is listed twice")
+        for key, root, database, php in rows:
+            if not isinstance(key, str) or key in reserved or not isinstance(root, str) or not root.startswith("/") \
+                    or not isinstance(database, str) or not database or type(php) is not bool:
+                raise ValueError(f"invalid product entry {key!r}")
+        return rows, None
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return (), f"The product registry {path} is unusable: {error}"
+
+
 # kind, path (None when there is no meaningful fixed root), reason when unsupported, extra denied
-# top-level names, product-relative deny pattern, fixed PHP config files.
-ACCESS_ROOTS = {
-    "herika": {"kind": "product", "path": "/var/www/html/HerikaServer", "deny_rel": PHP_PRODUCT_DENY,
-               "php_config": PHP_CONFIG},
-    "lorkhan": {"kind": "product", "path": "/opt/dwemerdistro/sources/LorkhanServer"},
-    "stobe": {"kind": "product", "path": "/var/www/html/StobeServer", "deny_rel": PHP_PRODUCT_DENY,
-              "php_config": PHP_CONFIG},
-    "dialectic": {"kind": "product", "path": "/var/www/html/DialecticServer", "deny_rel": PHP_PRODUCT_DENY,
-                  "php_config": PHP_CONFIG},
-    "reign": {"kind": "product", "path": "/var/www/html/ReignServer"},
+# top-level names, product-relative deny pattern, fixed PHP config files. Components are fixed here; product rows
+# come from the registry, and assistant_php adds PHP_PRODUCT_DENY and PHP_CONFIG. A product id may not reuse one.
+COMPONENT_ROOTS = {
     "cuda": {"kind": "component", "path": None, "unsupported": "gpu_global_mount"},
     "lmstudio": {"kind": "component", "path": None, "unsupported": "account_state_folder"},
     "minime": {"kind": "component", "path": "/home/dwemer/minime-t5"},
@@ -69,14 +89,20 @@ ACCESS_ROOTS = {
     "mimic3": {"kind": "component", "path": "/home/dwemer/mimic3"},
     "dashboard": {"kind": "component", "path": "/var/www/html/Dwemer-Dashboard"},
 }
+REGISTRY_PRODUCTS, REGISTRY_ERROR = load_products(COMPONENT_ROOTS)
+ACCESS_ROOTS = {key: dict({"kind": "product", "path": root},
+                          **({"deny_rel": PHP_PRODUCT_DENY, "php_config": PHP_CONFIG} if php else {}))
+                for key, root, _, php in REGISTRY_PRODUCTS}
+ACCESS_ROOTS.update(COMPONENT_ROOTS)
 # Python components point at their service source/startup folder, not their virtualenv; venvs, build output
 # and caches inside are excluded by DENY_DIRS and deny_top. Presence is only "the folder exists".
 
 # Roots whose text files ddistro_changes may propose edits to (still subject to deny_reason and its own type
-# rules). Fixed here; never extended from the model, environment, or catalog. cuda and lmstudio have no root.
-CHANGE_ROOTS = frozenset(("herika", "lorkhan", "stobe", "dialectic", "reign", "minime", "chimmcp", "audiocpp",
-                          "pockettts", "higgs", "chatterbox", "omnivoice", "xtts", "pipertts", "parakeet",
-                          "localwhisper", "text2vec", "llamacpp", "melotts", "mimic3", "dashboard"))
+# rules): every registry product and the components listed here; never extended from the model, environment,
+# or catalog. cuda and lmstudio have no root.
+CHANGE_ROOTS = frozenset(tuple(key for key, _, _, _ in REGISTRY_PRODUCTS) + (
+    "minime", "chimmcp", "audiocpp", "pockettts", "higgs", "chatterbox", "omnivoice", "xtts", "pipertts", "parakeet",
+    "localwhisper", "text2vec", "llamacpp", "melotts", "mimic3", "dashboard"))
 for _root_id, _spec in ACCESS_ROOTS.items():
     _spec["change"] = _root_id in CHANGE_ROOTS and bool(_spec["path"]) and not _spec.get("unsupported")
 
@@ -224,6 +250,8 @@ def clean_line(text, limit=None):
 def get_root(root_id):
     """The policy row for an id; ids come only from ACCESS_ROOTS."""
     if not isinstance(root_id, str) or root_id not in ACCESS_ROOTS:
+        if REGISTRY_ERROR:
+            raise AccessError("failed", REGISTRY_ERROR)
         raise AccessError("invalid_argument", "Unknown root. Use ddistro access roots for the valid ids.",
                           {"roots": sorted(ACCESS_ROOTS)})
     spec = ACCESS_ROOTS[root_id]
@@ -456,6 +484,8 @@ def bounded_int(value, name, low, high, default):
 
 def roots(presence=None):
     """Policy rows; presence is an optional {catalog id: state} map used only as a label."""
+    if REGISTRY_ERROR:
+        raise AccessError("failed", REGISTRY_ERROR)
     rows = []
     for root_id, spec in ACCESS_ROOTS.items():
         row = {"id": root_id, "kind": spec["kind"], "path": spec["path"], "read": not spec.get("unsupported"),
@@ -846,7 +876,7 @@ def config_get(root_id, key=None):
 
 # --- Database: dedicated reader role and a structured query builder ---------------
 
-DB_PRODUCTS = {"herika": "dwemer", "lorkhan": "lorkhan", "stobe": "stobe", "dialectic": "dialectic", "reign": "reign"}
+DB_PRODUCTS = {key: database for key, _, database, _ in REGISTRY_PRODUCTS}
 DB_ROLE = "ddreader"
 DB_ROLE_COMMENT = "DwemerDistro assistant read-only reader"
 DB_RUNUSER = "/usr/sbin/runuser"
@@ -885,7 +915,8 @@ PROJECTION_VIEW_SQL = (
     "CASE WHEN x.v IS NULL OR x.v IN ('null'::pg_catalog.jsonb, '\"\"'::pg_catalog.jsonb, '[]'::pg_catalog.jsonb, "
     "'{}'::pg_catalog.jsonb) THEN 0 ELSE 1 END AS middle_term_memory_present "
     "FROM %1$I.%3$I m CROSS JOIN LATERAL (SELECT (m.extended_data)::pg_catalog.jsonb -> 'middle_term_memory' AS v) x")
-DB_POLICY = {
+# Reviewed tables and columns per product, kept in code.
+REVIEWED_DB_POLICY = {
     "herika": {"profile_schema": re.compile(r"^chim_profile_[a-z0-9_]{1,48}\Z"),
                "meta": {"schema": "chim_meta", "table": "playthrough_profiles", "columns": ["id", "schema_name", "is_active"]},
                "tables": {"memory": _MEMORY, "memory_summary": _MEMORY_SUMMARY, "eventlog": _EVENTLOG,
@@ -925,9 +956,11 @@ DB_POLICY = {
                                       "is_animal": "n", "is_slave": "n", "gamets_last_updated": "n",
                                       "created_at": "n", "updated_at": "n"}},
               "notes": ["Only the public schema is reviewed for Stobe; playthrough schemas are not granted."]},
-    "lorkhan": {"tables": {}, "unsupported": "no_reviewed_tables"},
-    "reign": {"tables": {}, "unsupported": "no_reviewed_tables"},
 }
+# Reviewed tables apply only to a registry product; every other registry product has none reviewed.
+DB_POLICY = {key: spec for key, spec in REVIEWED_DB_POLICY.items() if key in DB_PRODUCTS}
+DB_POLICY.update({key: {"tables": {}, "unsupported": "no_reviewed_tables"}
+                  for key in DB_PRODUCTS if key not in DB_POLICY})
 IDENT = re.compile(r"^[a-z_][a-z0-9_]{0,62}\Z")
 AGGREGATES = ("count", "count_distinct", "sum", "min", "max", "avg")
 OPERATORS = {"eq": "=", "ne": "<>", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
@@ -938,6 +971,8 @@ RAW_SQL_HINT = ("Raw SQL is not accepted. Send a JSON object with table, and opt
 
 
 def db_policy(product):
+    if REGISTRY_ERROR:
+        raise AccessError("failed", REGISTRY_ERROR)
     if product not in DB_PRODUCTS:
         raise AccessError("invalid_argument", "Unknown product for db. Expected one of: " + ", ".join(DB_PRODUCTS) + ".")
     policy = DB_POLICY[product]
@@ -1670,6 +1705,9 @@ def refresh_grants(product, trigger, runner=None):
 
 
 if __name__ == "__main__":
+    if REGISTRY_ERROR:
+        sys.stderr.write(REGISTRY_ERROR + "\n")
+        sys.exit(1)
     if sys.argv[1:] == ["--emit-databases"]:  # product databases with reviewed tables, one per line
         sys.stdout.write("".join(DB_PRODUCTS[key] + "\n" for key, spec in DB_POLICY.items() if spec["tables"]))
         sys.exit(0)

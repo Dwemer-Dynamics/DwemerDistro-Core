@@ -601,13 +601,15 @@ db schema PRODUCT [--schema S] [--table T]
 db query PRODUCT --query-json OBJECT
 ```
 
-**Roots** are ids from a table in code: the five servers and the 18 catalog component ids. The
-catalog supplies no paths and grants nothing. Python components point at their fixed service source
+**Roots** are the servers in the root-owned product registry (their `root` folders) and the 18 catalog
+component ids from a table in code. An unusable registry leaves no server roots, and access, files,
+config and db commands fail with its reason. The catalog supplies no paths and grants nothing.
+Python components point at their fixed service source
 folder (for example minime `/home/dwemer/minime-t5`, xtts `/home/dwemer/xtts-api-server`, pipertts
 `/home/dwemer/piper`, localwhisper `/home/dwemer/remote-faster-whisper`, melotts
 `/home/dwemer/MeloTTS`, mimic3 `/home/dwemer/mimic3`), not their virtualenv. `present` only means that
 folder exists as a real directory; it says nothing about install health. `change` is true for the
-roots in the code-owned `CHANGE_ROOTS` set (the five servers and every component with a fixed
+roots in the `CHANGE_ROOTS` set (every registry server and every component with a fixed
 folder); ddistro_changes reads that flag and still applies these exclusions and its own file-type
 rules. `cuda` (`gpu_global_mount`) and `lmstudio`
 (`account_state_folder`) have no readable root and are `unsupported`. Paths are relative to a root.
@@ -623,7 +625,8 @@ Hard-linked files are refused. These are never listed into, searched, or read:
 - media, model weights and archives
 - likely secret files (`.env`, keys, certificates, anything named like a token, password or
   credential)
-- the PHP servers' `conf/conf.php`, per-NPC `conf/conf_*` files and `data/pictures`
+- for servers the registry marks `assistant_php`, `conf/conf.php`, per-NPC `conf/conf_*` files and
+  `data/pictures`
 
 Reading one of these is `refused` with `details.reason` `secret_path`, `excluded_vcs`,
 `excluded_dependency`, `excluded_runtime` or `excluded_media`.
@@ -636,7 +639,7 @@ values. It reads files up to 1 MiB and stops at 32 MiB, 5000 files, 20,000 entri
 With only `--name-glob` it searches names. Links and hard-linked files are never read; they are
 counted in `coverage.skipped` (`link`, `hard_link`), as are unreadable files.
 
-**Config** is parsed as data and never executed. It reads the PHP servers' `conf/conf.php` as plain
+**Config** is parsed as data and never executed. It reads `conf/conf.php` of the `assistant_php` servers as plain
 `$NAME[...] = literal;` assignments, plus JSON, INI/CFG/CONF and TOML files in the root, `conf/`
 and `config/`. YAML is listed as `unsupported_format`. Concatenation, function calls,
 interpolation and array literals are listed under `unparsed` by key and line only. A key that names
@@ -684,7 +687,7 @@ The reviewed columns are:
   `is_active` snapshot is never picked as live. Zero rows in `public` is a valid live answer.
 - dialectic: the same tables in `public`, except `questlog` and `core_npc_master`.
 - stobe: `memory`, `memory_summary`, `eventlog`, `diarylog` and `core_npc` descriptors.
-- lorkhan and reign: `unsupported` (`no_reviewed_tables`).
+- lorkhan, reign and any other registry server: `unsupported` (`no_reviewed_tables`).
 
 No connector, configuration, auth, settings or blob table, and no vector column, is granted.
 CHIM's playthrough clone copies tables and data only, never views or grants. Loading a playthrough
