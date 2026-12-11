@@ -106,7 +106,7 @@ class Ownership(unittest.TestCase):
         with self.assertRaises(api.ApiError) as error:
             self.route("POST", "/v1/conversations/" + self.cid + "/requests", client="game-b")
         self.assertEqual(error.exception.status, 404)
-        self.app.store.write("INSERT INTO requests VALUES(?,?,?,?,?,?,?)", ("r", self.cid, "game-a", "one", "hash", "completed", "private"))
+        self.app.store.write("INSERT INTO requests(id,conversation,client,idem,digest,state,answer) VALUES(?,?,?,?,?,?,?)", ("r", self.cid, "game-a", "one", "hash", "completed", "private"))
         with self.assertRaises(api.ApiError) as error:
             self.route("GET", "/v1/requests/r", client="game-b")
         self.assertEqual(error.exception.status, 404)
@@ -129,7 +129,7 @@ class Ownership(unittest.TestCase):
         self.assertEqual(error.exception.code, "idempotency_conflict")
 
     def test_register_store_does_not_reclassify_running_requests(self):
-        self.app.store.write("INSERT INTO requests VALUES(?,?,?,?,?,?,?)", ("r", self.cid, "game-a", "one", "hash", "running", ""))
+        self.app.store.write("INSERT INTO requests(id,conversation,client,idem,digest,state,answer) VALUES(?,?,?,?,?,?,?)", ("r", self.cid, "game-a", "one", "hash", "running", ""))
         second = api.Store()
         second.db.close()
         self.assertEqual(self.app.store.rows("SELECT state FROM requests")[0]["state"], "running")
