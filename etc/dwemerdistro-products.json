@@ -72,7 +72,12 @@
       "service_script": "scripts/distro-service.sh",
       "runtime_executable": "runtime/current/ReignServer",
       "runtime_version_file": "runtime/current/reign-linux-artifact.json",
-      "uninstall_keeps_data": true
+      "uninstall_keeps_data": true,
+      "global_keys": {
+        "token_path": "/etc/reignserver/global-keys.json",
+        "schema": "reign-global-keys-v1",
+        "providers": ["openrouter", "nano_gpt", "atlascloud", "ollama_cloud", "custom_openai", "openai", "google", "groq"]
+      }
     }
   ]
 }
