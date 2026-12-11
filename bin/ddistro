@@ -80,7 +80,7 @@ PRODUCTS = {
     "stobe": {"name": "Stobe (StobeServer)", "aliases": ["kenshi"], "branches": ["main", "dev", "stobe"]},
     "dialectic": {"name": "Dialectic (DialecticServer)", "aliases": ["fnv", "ttw"],
                   "branches": ["main", "dev", "dialectic"]},
-    "reign": {"name": "ReignServer", "aliases": [], "branches": ["main", "dev", "unstable", "reign"]},
+    "reign": {"name": "Reign (ReignServer)", "aliases": ["bannerlord"], "branches": ["main", "dev", "unstable", "reign"]},
 }
 ALIASES = {alias: key for key, product in PRODUCTS.items() for alias in product["aliases"]}
 
@@ -154,7 +154,7 @@ USAGE = """Usage: ddistro <command> [arguments] [--json] [--request-id ID]
   operations preview --target T --verb V [--branch B] [--task TASK --thread ID]   (root; a 120 s receipt, no change)
   operations apply --receipt ID --plan-sha256 HASH   (root; runs that one reviewed operation at most once)
 
-Products: herika (chim, skyrim), lorkhan, stobe (kenshi), dialectic (fnv, ttw), reign.
+Products: herika (chim, skyrim), lorkhan, stobe (kenshi), dialectic (fnv, ttw), reign (bannerlord).
 --force discards local edits to tracked server files; it is never added automatically."""
 
 
