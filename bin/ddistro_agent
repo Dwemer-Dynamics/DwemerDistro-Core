@@ -3585,7 +3585,9 @@ def client_manifest(document):
                           % (CLIENT_TOOLS, CLIENT_INSTRUCTIONS))
     specs, names = [], set()
     for tool in tools:
-        if not isinstance(tool, dict) or set(tool) - {"name", "description", "inputSchema"}:
+        # The normalized form ("type": "function") is accepted too: ddistro_api stores it and sends it to each session.
+        if (not isinstance(tool, dict) or set(tool) - {"type", "name", "description", "inputSchema"}
+                or tool.get("type", "function") != "function"):
             raise PolicyError(-32602, "each tool is an object of name, description and inputSchema")
         name, description, schema = tool.get("name"), tool.get("description"), tool.get("inputSchema")
         if (not isinstance(name, str) or not CLIENT_TOOL_NAME.match(name) or name.startswith("ddistro")

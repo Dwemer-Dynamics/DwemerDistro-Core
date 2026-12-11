@@ -104,8 +104,9 @@ ENGINE_MESSAGES = {
 
 
 class ApiError(Exception):
-    def __init__(self, status, code):
-        self.status, self.code = status, code
+    def __init__(self, status, code, detail=None):
+        # detail: a short internal reason for service.log and the request's error; never sent as the HTTP reply.
+        self.status, self.code, self.detail = status, code, detail
 
 
 def load_agent():
@@ -162,6 +163,9 @@ class Store:
                             ("callback", "callback TEXT"), ("manifest", "manifest TEXT")):
             if column not in columns:
                 self.db.execute("ALTER TABLE clients ADD COLUMN " + ddl)
+        # error: why a request failed before its turn ran (a short reason, never prompt text).
+        if "error" not in {row["name"] for row in self.db.execute("PRAGMA table_info(requests)").fetchall()}:
+            self.db.execute("ALTER TABLE requests ADD COLUMN error TEXT")
         self.db.commit()
 
     def rows(self, sql, args=()):
@@ -204,10 +208,24 @@ class Session:
         self.attached = False
         self.queued = False
         self.queue_cancel = False
+        self.exit_reason = None
         self.proc = subprocess.Popen([HELPER, "serve", "--task", conversation["task"], "--client-kind", conversation["kind"],
             "--api-owner-fd", str(app.owner.fd)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, pass_fds=(app.owner.fd,), start_new_session=True, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+            stderr=subprocess.PIPE, pass_fds=(app.owner.fd,), start_new_session=True, env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
         threading.Thread(target=self.pump, daemon=True).start()
+        self.stderr_reader = threading.Thread(target=self.drain_stderr, daemon=True)
+        self.stderr_reader.start()
+
+    def drain_stderr(self):
+        """Keeps only the worker's own refusal reason ({"error", "reason"}); the rest of its stderr (App Server
+        output) is discarded, never logged."""
+        with contextlib.suppress(OSError, ValueError):
+            for line in iter(lambda: self.proc.stderr.readline(4096), b""):
+                with contextlib.suppress(ValueError):
+                    message = json.loads(line)
+                    if (isinstance(message, dict) and message.get("error") in ("session_closed", "assistant_unavailable")
+                            and isinstance(message.get("reason"), str)):
+                        self.exit_reason = message["reason"][:80]
 
     def emit(self, message):
         data = json.dumps(message, separators=(",", ":"), ensure_ascii=True)
@@ -236,14 +254,15 @@ class Session:
         with self.lock:
             while key not in self.responses:
                 if self.closed or time.monotonic() >= deadline:
-                    raise ApiError(503, "runtime_unavailable")
+                    raise ApiError(503, "runtime_unavailable", method + (" worker_exited" if self.closed else " timeout"))
                 self.lock.wait(min(1, deadline - time.monotonic()))
             reply = self.responses.pop(key)
         if "error" in reply:
             if method in ("turn/start", EXTERNAL_TURN_START):
                 self.turn_done, self.final_state = True, "failed"
                 self.finish_if_safe()
-            raise ApiError(409, "runtime_refused")
+            error = reply["error"] if isinstance(reply["error"], dict) else {}
+            raise ApiError(409, "runtime_refused", "%s %s %s" % (method, error.get("code"), str(error.get("message"))[:120]))
         return reply.get("result", {})
 
     def finish_if_safe(self):
@@ -587,7 +606,15 @@ class App:
                 session.rpc("turn/start", {"threadId": session.thread, "input": message})
         except Exception as exc:
             state = "outcome_unknown" if submitted and not (isinstance(exc, ApiError) and exc.code == "runtime_refused") else "failed"
-            self.store.write("UPDATE requests SET state=? WHERE id=? AND state NOT IN ('cancelled','completed')", (state, request_id))
+            # A short reason (RPC method and error, the worker's refusal, or the exception type); never prompt text.
+            reason = (exc.code + (": " + exc.detail if exc.detail else "")) if isinstance(exc, ApiError) else type(exc).__name__
+            if session and session.closed:
+                session.stderr_reader.join(2)  # the worker's last stderr line may trail its stdout EOF
+            if session and session.exit_reason:
+                reason += " (worker: " + session.exit_reason + ")"
+            print(json.dumps({"event": "request_failed", "request": request_id, "state": state, "reason": reason}), flush=True)
+            self.store.write("UPDATE requests SET state=?, error=? WHERE id=? AND state NOT IN ('cancelled','completed')",
+                             (state, reason[:200], request_id))
             if session and reserved:
                 # A timeout after submission is ambiguous. Keep the reservation until broker completion/EOF.
                 if not submitted:
@@ -869,7 +896,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ApiError(404, "not_found")
             request = rows[0]
             if len(parts) == 3 and method == "GET":
-                return {key: request[key] for key in ("id", "conversation", "state", "answer")}
+                return {key: request[key] for key in ("id", "conversation", "state", "answer", "error")}
             conversation = app.owned(request["conversation"], client)
             session = app.sessions.get(conversation["id"])
             if len(parts) == 4 and parts[3] == "events" and method == "GET":

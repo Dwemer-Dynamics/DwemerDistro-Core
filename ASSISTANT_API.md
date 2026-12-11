@@ -167,7 +167,7 @@ All requests require `Authorization: Bearer TOKEN`. POST bodies are JSON.
 | POST `/v1/conversations` | `{}` -> `{id}` |
 | GET `/v1/conversations` | Own conversation identifiers, newest 100 |
 | POST `/v1/conversations/{id}/requests` | `{message, context?, idempotency_key}` -> `{id,state}` |
-| GET `/v1/requests/{id}` | Own request state and bounded answer |
+| GET `/v1/requests/{id}` | Own request state, bounded answer and `error` (a short reason when it failed before its turn ran, else null) |
 | GET `/v1/requests/{id}/events` | SSE text deltas, progress, final state |
 | POST `/v1/requests/{id}/cancel` | `{}` -> cancellation requested |
 
