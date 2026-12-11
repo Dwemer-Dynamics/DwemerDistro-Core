@@ -64,14 +64,28 @@ product_git() {
     git "${PRODUCT_GIT_HARDENING[@]}" -c safe.directory="$PRODUCT_ROOT" -C "$PRODUCT_ROOT" "$@"
 }
 
-# checkout and reset would run a filter command the checkout's own config sets, so refuse any. Only that config
-# (with its includes) is read: root-owned system and global config, such as a large-file filter, stays trusted.
-refuse_product_git_filters() {
-    local status
-    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null product_git config --name-only --get-regexp '^filter\.' >/dev/null 2>&1
-    status=$?
-    [ "$status" -ne 0 ] || fail "$PRODUCT configures a git filter in its checkout; refusing to run it as root."
-    [ "$status" -eq 1 ] || fail "Could not read the git config of $PRODUCT."
+# Before root git talks to a remote or changes files in a checkout, its own .git/config may hold only plain
+# repository settings: anything else (core.sshCommand, url.*.insteadOf, credential.*, filter.*, include.*, ...)
+# could run a command as root. origin must be the product's registry URL, or Herika's legacy URL it migrates from.
+# Root-owned system and global config stay trusted. update_gws keeps the same allowlist.
+check_product_git_config() {
+    local keys key bad="" origins=0 url
+    keys="$(product_git config --local --list --name-only)" || fail "Could not read the git config of $PRODUCT."
+    while IFS= read -r key; do
+        case "$key" in
+            core.repositoryformatversion|core.filemode|core.bare|core.logallrefupdates|core.symlinks|core.ignorecase|core.sharedrepository) ;;
+            remote.*.url|remote.*.pushurl|remote.*.fetch|branch.*.remote|branch.*.merge|branch.*.rebase) ;;
+            *) bad="$bad $key" ;;
+        esac
+        [ "$key" != remote.origin.url ] || origins=$((origins + 1))
+    done <<< "$keys"
+    [ -z "$bad" ] || fail "$PRODUCT_ROOT/.git/config has settings root will not run git with:$bad. Remove each with git -C $PRODUCT_ROOT config --local --unset-all <name>, then try again."
+    url="$(product_git config --local --get remote.origin.url)"
+    case "$origins:$url" in
+        "1:$PRODUCT_REPOSITORY"|"1:${PRODUCT_REPOSITORY%.git}") return 0 ;;
+        1:https://github.com/abeiro/HerikaServer.git|1:https://github.com/abeiro/HerikaServer) [ "$PRODUCT" != herika ] || return 0 ;;
+    esac
+    fail "$PRODUCT's git origin is not $PRODUCT_REPOSITORY; root will not fetch from it. Set it with git -C $PRODUCT_ROOT remote set-url origin $PRODUCT_REPOSITORY, then try again."
 }
 
 # Record provenance before changing origin, so an interrupted migration can be retried.
@@ -406,6 +420,7 @@ migrate_product_repository_origin() {
         https://github.com/abeiro/HerikaServer.git|\
         https://github.com/abeiro/HerikaServer|\
         git@github.com:abeiro/HerikaServer.git)
+            check_product_git_config
             remote_refs="$(product_git \
                 ls-remote --heads "$PRODUCT_REPOSITORY" \
                 refs/heads/aiagent refs/heads/dev refs/heads/unstable 2>/dev/null)" \
@@ -1214,7 +1229,7 @@ classify_update_blocker() {
 update_repository() {
     local branch="$1"
     [ -d "$PRODUCT_ROOT/.git" ] || fail "$PRODUCT is not installed."
-    refuse_product_git_filters
+    check_product_git_config
 
     migrate_product_repository_origin
     info "Updating $PRODUCT on branch $branch."
