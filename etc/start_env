@@ -126,7 +126,7 @@ check_port() {
     local attempt=1
 
     while (( attempt <= retries )); do
-        if netstat -lNnp | grep ":$port" &>/dev/null; then
+        if ss -ltnH 2>/dev/null | awk -v port="$port" '$4 ~ ":" port "$" { found = 1 } END { exit !found }'; then
             echo " started "
             return 0
         else
@@ -231,6 +231,9 @@ if [ ! -x "$SERVER_MANAGER" ]; then
     SERVER_MANAGER="/home/dwemer/dwemerdistro/bin/ddistro_server"
 fi
 
+# Start PostgreSQL once, before any product needs it; clusters already running are left as they are.
+/etc/init.d/postgresql start
+
 # Registry products, one line each: <id> <before-database|after-database> <root> <apache error log|-> <system service|->
 MANAGED_PRODUCTS=()
 DIALECTIC_DATABASE_READY=0
@@ -259,13 +262,23 @@ fi
 echo "Starting Apache/PHP/PGSQL Server"
 # Shared loopback listener for custom mods on CUSTOM_MODS_PORT; official sites are not touched.
 /usr/local/bin/ddistro_custom_mod setup-web || echo "WARNING: The custom mod listener needs attention; official servers are unaffected."
-/etc/init.d/apache2 restart &>/dev/null
-/etc/init.d/postgresql restart
+# Restart only the distro Apache, found through its pidfile. The init script's restart refuses to
+# start it while another apache2 (such as a product's private runtime) runs and this one does not.
+if /etc/init.d/apache2 status >/dev/null 2>&1; then
+    /etc/init.d/apache2 restart
+else
+    /etc/init.d/apache2 start
+fi
+echo -ne "Checking Apache "
+if ! check_port 8081; then
+    echo "WARNING: Apache is not listening on port 8081; the dashboard and server web pages are unavailable. Config test output:"
+    apache2ctl configtest 2>&1 | sed 's/^/  /'
+fi
 
 # Custom mod workers (setup.service_script), after Apache and PostgreSQL; each runs as dwemer.
 /usr/local/bin/ddistro_custom_mod start-services || echo "WARNING: A custom mod service needs attention; see /var/log/dwemerdistro-custom-mods/. Official servers are unaffected."
 
-# Products declaring startup_after_database start their workers after the database restart so they can claim jobs.
+# Products declaring startup_after_database start their workers after Apache and PostgreSQL so they can claim jobs.
 for managed_product_line in "${MANAGED_PRODUCTS[@]}"; do
     read -r managed_product startup_phase _ <<< "$managed_product_line"
     [ "$startup_phase" = after-database ] || continue
@@ -310,7 +323,9 @@ fi
 if [ -f  "/home/dwemer/mimic3/start.sh" ]; then
 	echo -ne  "Starting Mimic3 TTS "
 	su dwemer -c /home/dwemer/mimic3/start.sh
-	check_port 59125
+	if ! check_port 59125; then
+		L_MIMIC=1
+	fi
 else
 	echo "Skipping Mimic3 TTS (not enabled)"
 	L_MIMIC=1
@@ -319,7 +334,9 @@ fi
 if [ -f  "/home/dwemer/MeloTTS/start.sh" ]; then
 	echo -ne  "Starting MeloTTS "
 	su dwemer -c /home/dwemer/MeloTTS/start.sh
-	check_port 8084
+	if ! check_port 8084; then
+		L_MELOTTS=1
+	fi
 else
 	echo "Skipping MeloTTS (not enabled)"
 	L_MELOTTS=1
@@ -391,7 +408,9 @@ if [ -f "/home/dwemer/piper/cuda-keyring_1.1-1_all.deb" ]; then
     if [ -f  "/home/dwemer/piper/start.sh" ]; then
         echo -ne  "Starting Piper-TTS "
         su dwemer -c /home/dwemer/piper/start.sh
-        check_port 5000
+        if ! check_port 5000; then
+            L_PIPERTTS=1
+        fi
     else
         echo "Skipping Piper-TTS (not enabled)"
         L_PIPERTTS=1
@@ -404,7 +423,9 @@ fi
 if [ -f  "/home/dwemer/remote-faster-whisper/config.yaml" ]; then
 	echo -ne  "Starting LocalWhisper Server "
 	su dwemer -c "/home/dwemer/remote-faster-whisper/start.sh"
-	check_port 9876
+	if ! check_port 9876; then
+		L_WHISPER=1
+	fi
 else
 	L_WHISPER=1
 	echo  "Skipping LocalWhisper Server (not enabled)"
@@ -413,7 +434,9 @@ fi
 if [ -f  "/home/dwemer/xtts-api-server/start.sh" ]; then
 	echo -ne  "Starting CHIM XTTS server"
 	su dwemer -c "/home/dwemer/xtts-api-server/start.sh"
-	check_port "$XTTS_PORT"
+	if ! check_port "$XTTS_PORT"; then
+		L_XTTSV2=1
+	fi
 else
 	echo  "Skipping CHIM XTTS server (not enabled)"
 	L_XTTSV2=1
@@ -452,12 +475,16 @@ fi
 if [ "$MCP_ENABLED" = "1" ] && [ -f "/home/dwemer/CHIM-MCP/start.sh" ]; then
 	echo -ne  "Starting CHIM MCP Server "
 	su dwemer -c /home/dwemer/CHIM-MCP/start.sh
-	check_port 3100
+	if ! check_port 3100; then
+		L_MCPSERVER=1
+	fi
 elif [ "$MCP_ENABLED" = "1" ] && [ -f "/home/dwemer/chim-mcp-server/start.sh" ]; then
 	# Backward compatibility for older installs.
 	echo -ne  "Starting CHIM MCP Server (legacy path) "
 	su dwemer -c /home/dwemer/chim-mcp-server/start.sh
-	check_port 3100
+	if ! check_port 3100; then
+		L_MCPSERVER=1
+	fi
 else
 	if [ "$MCP_ENABLED" != "1" ]; then
 		echo "Skipping CHIM MCP Server (disabled by user)"
@@ -473,9 +500,7 @@ export PGPASSWORD=dwemer
 
 # Check if the Herika database connection works and create/update IP records.
 if [ -d "/var/www/html/HerikaServer" ]; then
-  # Wait for PostgreSQL to be fully ready before writing CHIM network settings.
-  sleep 2
-  if ! psql -X -v ON_ERROR_STOP=1 -h localhost -U dwemer -d dwemer <<SQL
+  if psql -X -v ON_ERROR_STOP=1 -h localhost -U dwemer -d dwemer <<SQL
 BEGIN;
 CREATE TABLE IF NOT EXISTS conf_opts (id VARCHAR(255) PRIMARY KEY, value TEXT);
 INSERT INTO conf_opts (id, value)
@@ -484,10 +509,10 @@ ON CONFLICT (id) DO UPDATE SET value = EXCLUDED.value;
 COMMIT;
 SQL
   then
-    echo "Server startup failed: CHIM could not save its database settings."
-    exit 1
+    echo "Network IPs saved to HerikaServer database successfully."
+  else
+    echo "WARNING: CHIM could not save its network settings to its database; other services keep running."
   fi
-  echo "Network IPs saved to HerikaServer database successfully."
 fi
 
 unset PGPASSWORD
@@ -589,16 +614,24 @@ if runuser -u dwemer -- test -r /usr/local/bin/ddistro_lmstudio &&
    runuser -u dwemer -- test -x /usr/local/bin/ddistro_lmstudio; then
     runuser -u dwemer -- /usr/local/bin/ddistro_lmstudio shutdown
 fi
-if [ -x /usr/local/bin/ddistro_server ]; then /usr/local/bin/ddistro_server stop-services; fi
+if [ -x "$SERVER_MANAGER" ]; then "$SERVER_MANAGER" stop-services; fi
 for managed_product_line in "${MANAGED_PRODUCTS[@]}"; do
     read -r _ _ _ _ system_service <<< "$managed_product_line"
     if [ "$system_service" != "-" ] && [ -x "/etc/init.d/$system_service" ]; then service "$system_service" stop; fi
 done
 if [ -x /home/dwemer/higgs-tts/service.sh ]; then /home/dwemer/higgs-tts/service.sh stop; fi
 if [ -x /usr/local/bin/ddistro_app_services ]; then /usr/local/bin/ddistro_app_services stop >/dev/null 2>&1 || true; fi
+if [ -x /usr/local/bin/ddistro_custom_mod ]; then /usr/local/bin/ddistro_custom_mod stop-services || true; fi
 killall -15 -u dwemer
+# Give dwemer's processes up to 10 seconds to close their database and web connections.
+for _ in {1..20}; do
+    pgrep -u dwemer >/dev/null || break
+    sleep 0.5
+done
+if pgrep -u dwemer >/dev/null; then killall -9 -u dwemer; fi
 
-/etc/init.d/apache2 stop
+# Stop only the distro Apache (its pidfile); another apache2 instance is never touched.
+if /etc/init.d/apache2 status >/dev/null 2>&1; then /etc/init.d/apache2 stop; fi
 /etc/init.d/postgresql stop
 
 echo "DwemerDistro has stopped running"

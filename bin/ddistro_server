@@ -532,7 +532,12 @@ acquire_operation_lock() {
 }
 
 postgres_ready() {
-    pg_isready -p "$POSTGRES_PORT" -d template1 -q >/dev/null 2>&1
+    # As root, ping as postgres; a ping as root logs "role \"root\" does not exist" on every check.
+    if [ "$(id -u)" -eq 0 ]; then
+        sudo -u postgres pg_isready -p "$POSTGRES_PORT" -d template1 -q >/dev/null 2>&1
+    else
+        pg_isready -p "$POSTGRES_PORT" -d template1 -q >/dev/null 2>&1
+    fi
 }
 
 start_postgres() {
@@ -789,9 +794,13 @@ run_php_updates() {
     local herika_payload_ready
 
     update_log="$(mktemp)" || fail "Could not create a temporary migration log."
-    php "$update_runner" 2>&1 | tee "$update_log"
+    timeout 600 php "$update_runner" 2>&1 | tee "$update_log"
     update_status=${PIPESTATUS[0]}
 
+    if [ "$update_status" -eq 124 ]; then
+        rm -f "$update_log"
+        fail "$label database updates did not finish within 10 minutes and were stopped."
+    fi
     if [ "$update_status" -ne 0 ]; then
         rm -f "$update_log"
         fail "$label database updates failed."
@@ -982,7 +991,8 @@ EOF
             fi
             a2ensite "${PRODUCT_VHOST%.conf}" >/dev/null
             apache2ctl configtest
-            if pgrep -x apache2 >/dev/null; then service apache2 reload; fi
+            # Reload only when the distro Apache (its pidfile) runs; another apache2 instance does not count.
+            if service apache2 status >/dev/null 2>&1; then service apache2 reload; fi
         )
         [ "$?" -eq 0 ] || fail "$PRODUCT_NAME web configuration failed."
         return 0
