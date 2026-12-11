@@ -13,7 +13,8 @@
       "branches": ["main", "dev", "aiagent"],
       "vhost": "",
       "port": 8081,
-      "service_script": ""
+      "service_script": "",
+      "apache_error_log": "error.log"
     },
     {
       "id": "lorkhan",
@@ -31,6 +32,7 @@
       "deploy_script": "scripts/deploy-wsl.sh",
       "deployed_root": "/var/www/html/LorkhanServer",
       "system_service": "lorkhanserver-worker",
+      "startup_after_database": true,
       "uninstall_keeps_data": true
     },
     {
@@ -59,7 +61,10 @@
       "branches": ["main", "dev", "dialectic"],
       "vhost": "dialectic.conf",
       "port": 8088,
-      "service_script": ""
+      "service_script": "",
+      "apache_error_log": "dialectic_error.log",
+      "update_last": true,
+      "update_failure_separate": true
     },
     {
       "id": "reign",

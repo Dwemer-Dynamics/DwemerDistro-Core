@@ -62,12 +62,8 @@ acquire_maintenance_lock() {
 acquire_maintenance_lock
 trap 'flock -u 7 2>/dev/null || true' EXIT
 
-UPDATE_HERIKA=1
-UPDATE_STOBE=1
-UPDATE_DIALECTIC=1
-UPDATE_REIGN=1
-UPDATE_LORKHAN=1
-DIALECTIC_UPDATE_FAILED=0
+# Servers whose update failure is reported after every other component (registry update_failure_separate).
+SEPARATE_FAILED_COMPONENTS=()
 COMPONENT_UPDATE_FAILED=0
 FAILED_COMPONENTS=""
 CURRENT_SECTION="shared components"
@@ -195,28 +191,65 @@ ensure_dialectic_runtime_permissions() {
     return 0
 }
 
-# Optional selective server updates.
+# Official servers come from the registry ddistro_server reads. An installed copy reads only the
+# root-owned file; a checkout run reads the registry beside it. Products are listed in update order:
+# registry order, with update_last products at the end. Each record holds root, deploy-script flag,
+# unstable-branch flag and update_failure_separate flag.
+PRODUCTS_REGISTRY="/usr/local/lib/dwemerdistro/products.json"
+if [ "$(cd "$(dirname "$0")" && pwd -P)" != "/usr/local/bin" ]; then
+    PRODUCTS_REGISTRY="$(cd "$(dirname "$0")/.." && pwd -P)/etc/dwemerdistro-products.json"
+fi
+UPDATE_PRODUCT_IDS=()
+declare -A UPDATE_PRODUCT_RECORDS=()
+declare -A SKIPPED_PRODUCTS=()
+while IFS=$'\x1f' read -r product_id product_record; do
+    UPDATE_PRODUCT_IDS+=("$product_id")
+    UPDATE_PRODUCT_RECORDS["$product_id"]="$product_record"
+done < <(python3 -I - "$PRODUCTS_REGISTRY" <<'PY'
+import json, os, re, sys
+
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if path.startswith("/usr/local/lib/") and (info.st_uid != 0 or info.st_mode & 0o022):
+            raise ValueError("must be owned by root and writable only by root")
+        products = json.load(handle)["products"]
+    rows = []
+    for product in products:
+        flags = [product.get("update_last", False), product.get("update_failure_separate", False)]
+        deploy_script = product.get("deploy_script", "")
+        fields = [product["id"], product["root"], "1" if deploy_script else "0",
+                  "1" if "unstable" in product["branches"] else "0", "1" if flags[1] else "0"]
+        if not all(isinstance(flag, bool) for flag in flags) or not isinstance(deploy_script, str) \
+                or not re.fullmatch(r"[a-z][a-z0-9]*", fields[0]) or not fields[1].startswith("/") \
+                or any(not isinstance(field, str) or re.search(r"[\x00-\x1f]", field) for field in fields):
+            raise ValueError("invalid product entry")
+        rows.append((flags[0], fields))
+    for _, fields in sorted(rows, key=lambda row: row[0]):
+        print("\x1f".join(fields))
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    print(f"[FAIL] The product registry {path} is unusable: {error}", file=sys.stderr)
+    sys.exit(1)
+PY
+)
+if [ "${#UPDATE_PRODUCT_IDS[@]}" -eq 0 ]; then
+    mark_component_failed "product registry"
+    print_warning "The product registry $PRODUCTS_REGISTRY could not be read; server updates were skipped."
+fi
+
+# Optional selective server updates: --skip-<product id> for any registry product.
 while [ $# -gt 0 ]; do
-    case "$1" in
-        --skip-herika)
-            UPDATE_HERIKA=0
-            ;;
-        --skip-stobe)
-            UPDATE_STOBE=0
-            ;;
-        --skip-dialectic)
-            UPDATE_DIALECTIC=0
-            ;;
-        --skip-lorkhan)
-            UPDATE_LORKHAN=0
-            ;;
-        --skip-reign)
-            UPDATE_REIGN=0
-            ;;
-        *)
-            print_warning "Unknown option '$1' ignored"
-            ;;
-    esac
+    skip_known=0
+    for product_id in "${UPDATE_PRODUCT_IDS[@]}"; do
+        if [ "$1" = "--skip-$product_id" ]; then
+            SKIPPED_PRODUCTS["$product_id"]=1
+            skip_known=1
+        fi
+    done
+    if [ "$skip_known" -eq 0 ]; then
+        print_warning "Unknown option '$1' ignored"
+    fi
     shift
 done
 
@@ -241,7 +274,7 @@ fi
 update_installed_server() {
     local product="$1"
     local include="$2"
-    local root="$3"
+    local root has_deploy_script allows_unstable
     local branch_choice="main"
     local current_branch=""
     local status_json=""
@@ -250,6 +283,7 @@ update_installed_server() {
     if [ "$include" -ne 1 ]; then
         return 0
     fi
+    IFS=$'\x1f' read -r root has_deploy_script allows_unstable _ <<< "${UPDATE_PRODUCT_RECORDS[$product]}"
     if [ ! -x "$SERVER_MANAGER" ]; then
         print_warning "Server manager is unavailable; skipping $product update."
         return 1
@@ -259,16 +293,16 @@ update_installed_server() {
         print_warning "Could not inspect $product; update skipped."
         return 1
     fi
-    # LORKHAN disable retains its source and database. Only explicit Repair re-enables it.
-    if [ "$product" = lorkhan ] && printf '%s' "$status_json" | grep -q '"state":"needs-repair"'; then
-        print_warning "LORKHAN is disabled or needs repair; use Repair in the launcher."
+    # Disabling a product with a deploy script retains its source and database. Only explicit Repair re-enables it.
+    if [ "$has_deploy_script" = 1 ] && printf '%s' "$status_json" | grep -q '"state":"needs-repair"'; then
+        print_warning "${product^^} is disabled or needs repair; use Repair in the launcher."
         return 0
     fi
     current_branch=$(git -c safe.directory="$root" -C "$root" branch --show-current 2>/dev/null || true)
     case "$current_branch" in
         dev|unstable) branch_choice="dev" ;;
     esac
-    if { [ "$product" = reign ] || [ "$product" = lorkhan ]; } && [ "$current_branch" = unstable ]; then branch_choice="unstable"; fi
+    if [ "$allows_unstable" = 1 ] && [ "$current_branch" = unstable ]; then branch_choice="unstable"; fi
     if [ "$PRESERVE_LOCAL_CHANGES" -eq 1 ] && ! preserve_server_ready "$root" "$branch_choice" "$status_json"; then
         mark_component_preserved "$product" "$PRESERVE_DETAIL"
         return 0
@@ -638,9 +672,9 @@ run_preserved_updates() {
 }
 
 finish_update() {
-    if [ "$DIALECTIC_UPDATE_FAILED" -ne 0 ]; then
-        mark_component_failed "DialecticServer"
-    fi
+    for separate_failed in "${SEPARATE_FAILED_COMPONENTS[@]}"; do
+        mark_component_failed "$separate_failed"
+    done
     if [ -n "$PRESERVED_COMPONENTS" ]; then
         printf "${BOLD}Left as installed to keep local changes: %s${NC}\n" "$PRESERVED_COMPONENTS"
     fi
@@ -670,13 +704,20 @@ else
 fi
 
 if [ "$PHP_SECURITY_READY" -eq 1 ]; then
-    update_installed_server herika "$UPDATE_HERIKA" /var/www/html/HerikaServer || mark_component_failed "HerikaServer"
-    update_installed_server lorkhan "$UPDATE_LORKHAN" /opt/dwemerdistro/sources/LorkhanServer || mark_component_failed "LorkhanServer"
-    update_installed_server stobe "$UPDATE_STOBE" /var/www/html/StobeServer || mark_component_failed "StobeServer"
-    update_installed_server reign "$UPDATE_REIGN" /var/www/html/ReignServer || mark_component_failed "ReignServer"
-    if ! update_installed_server dialectic "$UPDATE_DIALECTIC" /var/www/html/DialecticServer; then
-        DIALECTIC_UPDATE_FAILED=1
-    fi
+    # A failure is reported by the server root folder name, for example HerikaServer.
+    for product_id in "${UPDATE_PRODUCT_IDS[@]}"; do
+        IFS=$'\x1f' read -r product_root _ _ failure_separate <<< "${UPDATE_PRODUCT_RECORDS[$product_id]}"
+        include_product=1
+        [ -z "${SKIPPED_PRODUCTS[$product_id]:-}" ] || include_product=0
+        if update_installed_server "$product_id" "$include_product"; then
+            continue
+        fi
+        if [ "$failure_separate" = 1 ]; then
+            SEPARATE_FAILED_COMPONENTS+=("${product_root##*/}")
+        else
+            mark_component_failed "${product_root##*/}"
+        fi
+    done
 fi
 
 if [ "$PRESERVE_LOCAL_CHANGES" -eq 1 ]; then

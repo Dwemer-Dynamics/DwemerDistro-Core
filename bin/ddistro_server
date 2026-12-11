@@ -187,6 +187,7 @@ Commands:
   start-services [product] | stop-services [product]
   rollback-list <product>
   rollback <product> <version>
+  products
 
 Reign production is reign; it also exposes dev and unstable. Other products keep main/dev choices.
 Reign uninstall retains its database and data; repair reinstalls it.
@@ -1835,6 +1836,40 @@ case "$COMMAND" in
         else
             startup_product "$REQUESTED"
         fi
+        ;;
+    products)
+        # Read-only list for start_env, one line per product in registry order:
+        # <id> <before-database|after-database> <root> <apache error log name|-> <system service|->
+        [ "$#" -eq 0 ] || fail "products accepts no arguments." 64
+        python3 -I - "$PRODUCTS_REGISTRY" <<'PY'
+import json, os, re, sys
+
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if path.startswith("/usr/local/lib/") and (info.st_uid != 0 or info.st_mode & 0o022):
+            raise ValueError("must be owned by root and writable only by root")
+        products = json.load(handle)["products"]
+    lines = []
+    for product in products:
+        after_database = product.get("startup_after_database", False)
+        fields = [product["id"], "after-database" if after_database is True else "before-database",
+                  product["root"], product.get("apache_error_log", "") or "-",
+                  product.get("system_service", "") or "-"]
+        if not isinstance(after_database, bool) or not re.fullmatch(r"[a-z][a-z0-9]*", fields[0]) \
+                or not all(isinstance(field, str) for field in fields) \
+                or not re.fullmatch(r"/[A-Za-z0-9._/-]+", fields[2]) \
+                or not re.fullmatch(r"-|[A-Za-z0-9_][A-Za-z0-9._-]*", fields[3]) \
+                or not re.fullmatch(r"-|[A-Za-z0-9_][A-Za-z0-9._@-]*", fields[4]):
+            raise ValueError("invalid product entry")
+        lines.append(" ".join(fields))
+    print("\n".join(lines))
+except (OSError, ValueError, KeyError, TypeError) as error:
+    print(f"[FAIL] The product registry {path} is unusable: {error}", file=sys.stderr)
+    sys.exit(1)
+PY
+        exit $?
         ;;
     -h|--help|help)
         usage
