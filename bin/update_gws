@@ -542,8 +542,10 @@ preserve_server_ready() {
         https://github.com/Dwemer-Dynamics/*|git@github.com:Dwemer-Dynamics/*) ;;
         *) PRESERVE_DETAIL="its origin is not a Dwemer-Dynamics repository"; return 1 ;;
     esac
-    # The same fetch ddistro_server update makes as root.
-    if ! run_privileged_status git -c safe.directory="$PRESERVE_REPO" -C "$PRESERVE_REPO" fetch --quiet origin \
+    # The same fetch ddistro_server update makes as root, with the same options so the checkout's own config
+    # runs no fsmonitor command, hook or pager as root and its replace refs are ignored.
+    if ! run_privileged_status git --no-pager --no-replace-objects -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+            -c safe.directory="$PRESERVE_REPO" -C "$PRESERVE_REPO" fetch --quiet origin \
             "+refs/heads/$branch:refs/remotes/origin/$branch" \
         || ! old=$(preserve_git rev-parse --verify -q 'HEAD^{commit}') \
         || ! new=$(preserve_git rev-parse --verify -q "refs/remotes/origin/$branch^{commit}"); then

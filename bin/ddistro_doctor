@@ -1024,7 +1024,7 @@ check_background_service() {
     fi
 
     info "Starting Herika background processor"
-    nohup bash "$start_script" >/dev/null 2>&1 < /dev/null &
+    su "$APP_USER" -c "nohup bash '$start_script' >/dev/null 2>&1 </dev/null &"
 
     local attempt=0
     while [ "$attempt" -lt 30 ]; do

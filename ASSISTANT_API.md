@@ -92,10 +92,10 @@ chat clients get 403 `permission_denied`.
 | POST `/v1/operations/preview` | `{target, verb, branch?}` -> `{receipt, plan_sha256, summary, expires_at, impact}` |
 | POST `/v1/operations/apply` | `{receipt, plan_sha256}` -> `{state, verified, summary, checks}` |
 
-- Target kinds and verbs: `apache` `restart`; `server` (herika, lorkhan, stobe,
-  dialectic, reign) `update` on a branch the target lists; `component` (shipped
-  TTS/STT) `start`, `stop`, `restart`. Install, repair, uninstall, `--force`,
-  PostgreSQL, shell, SQL, paths and raw commands are never reachable. ASSISTANT.md
+- Target kinds and verbs: `apache` `restart`; `component` (shipped TTS/STT)
+  `start`, `stop`, `restart`. Server update, install, repair and uninstall run git
+  and product setup as root, so a web client never reaches them; nor `--force`,
+  PostgreSQL, shell, SQL, paths or raw commands. ASSISTANT.md
   "Typed service operations" defines each handler and its verification.
 - The API runs `/usr/local/bin/ddistro operations targets|preview|apply ... --json`
   exactly as the broker runs ddistro: the trusted root-owned file, fixed PATH, no

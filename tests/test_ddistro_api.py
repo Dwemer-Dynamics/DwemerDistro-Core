@@ -1101,7 +1101,7 @@ class WebOperations(unittest.TestCase):
             with self.assertRaises(api.ApiError) as error:
                 self.handler.route("POST", "/v1/operations/preview", body, "chevo", "web")
             self.assertEqual((error.exception.status, error.exception.code["code"]), (400, "invalid_arguments"))
-        for verb in ("install", "uninstall", "repair"):
+        for verb in ("install", "uninstall", "repair", "update"):
             with self.assertRaises(api.ApiError) as error:
                 self.handler.route("POST", "/v1/operations/preview", {"target": "herika", "verb": verb}, "chevo", "web")
             self.assertEqual(error.exception.code["code"], "unsupported")

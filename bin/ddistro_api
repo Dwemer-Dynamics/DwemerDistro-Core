@@ -59,8 +59,9 @@ WEB_TARGET = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
 WEB_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
 WEB_RECEIPT = re.compile(r"^[0-9a-f]{32}\Z")
 WEB_HASH = re.compile(r"^[0-9a-f]{64}\Z")
-# Web verbs: apache restart, server update (never install, repair, uninstall or --force), component start/stop/restart.
-WEB_VERBS = ("restart", "update", "start", "stop")
+# Web verbs: apache restart and component start/stop/restart. Never a server update, install, repair or uninstall:
+# those run git and product setup as root, which a web token must not reach.
+WEB_VERBS = ("restart", "start", "stop")
 WEB_BODY = 4096
 WEB_APPLY_WAIT = 45  # past this an apply answers executing; the same apply later returns the recorded outcome
 WEB_APPLY_KEEP = 32
