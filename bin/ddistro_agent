@@ -247,7 +247,7 @@ def load_products(reserved):
 
 # Shared logs, not servers: the schema offers them only as log_source. Threads started before log_source existed were
 # declared product apache/postgres for logs, so tool_argv still accepts that form for logs (and only for logs).
-TOOL_LOG_SOURCES = ("apache", "postgres", "chevo")
+TOOL_LOG_SOURCES = ("apache", "postgres", "chim4")
 # The readable component roots, fixed in code; product roots come from the registry.
 EXPLORE_COMPONENTS = ("minime", "chimmcp", "audiocpp", "pockettts", "higgs", "chatterbox", "omnivoice", "xtts",
                       "pipertts", "parakeet", "localwhisper", "text2vec", "llamacpp", "melotts", "mimic3", "dashboard")
@@ -259,7 +259,7 @@ TOOL_LOGS = dict({key: logs for key, _, logs, _ in REGISTRY_PRODUCTS},
                  apache=tuple(dict.fromkeys(("error.log", "other_vhosts_access.log", "stobe_error.log")
                                             + tuple(log for _, _, _, log in REGISTRY_PRODUCTS if log))),
                  postgres=("main",),
-                 chevo=("chim.log", "service.log", "output_to_plugin.log", "output_from_llm.log", "stt.log",
+                 chim4=("chim.log", "service.log", "output_to_plugin.log", "output_from_llm.log", "stt.log",
                         "vision.log", "php-errors.log", "php-fpm.log", "apache-error.log", "apache-access.log"))
 TOOL_OPERATIONS = ("inventory", "status", "models", "logs", "health", "performance", "model_options", "update_check")
 # A flat schema (no oneOf/if-then): the native tool API rejects conditional JSON Schema, so pairing rules are runtime checks.
@@ -293,7 +293,7 @@ TOOL_SPEC = {
         "query": {"type": "string", "maxLength": 200,
                   "description": "logs only: literal text (not a pattern), case-insensitive, matched in the bounded tail"},
         "id": {"type": "string", "maxLength": 80,
-               "description": "chevo logs only: exact request, message, chain, session, or LLM log ID"},
+               "description": "chim logs only: exact request, message, chain, session, or LLM log ID"},
         "since": {"type": "string", "maxLength": 20,
                   "description": "logs only: UTC time exactly like 2026-10-20T14:00:00Z; keeps lines dated at or after it"}}},
 }
@@ -2797,8 +2797,8 @@ def tool_argv(arguments):
         argv += ["--query", query]
     if "id" in arguments:
         value = arguments["id"]
-        if product != "chevo" or not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", value):
-            raise PolicyError(-32602, "id requires a valid exact chevo correlation ID")
+        if product != "chim4" or not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", value):
+            raise PolicyError(-32602, "id requires a valid exact chim correlation ID")
         argv += ["--id", value]
     if "since" in arguments:
         since = arguments["since"]
