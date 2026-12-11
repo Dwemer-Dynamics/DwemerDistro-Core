@@ -554,7 +554,7 @@ SERVICE_TARGETS = {"apache": ("restart",), "herika": ("install", "update"), "lor
                    "stobe": ("install", "update"), "dialectic": ("install", "update"), "reign": ("install", "update")}
 SERVICE_VERBS = ("restart", "install", "update")
 SERVICE_NAMES = {"apache": "Apache web server", "herika": "CHIM (HerikaServer)", "lorkhan": "LorkhanServer",
-                 "stobe": "Stobe (StobeServer)", "dialectic": "Dialectic (DialecticServer)", "reign": "ReignServer"}
+                 "stobe": "Stobe (StobeServer)", "dialectic": "Dialectic (DialecticServer)", "reign": "Reign (ReignServer)"}
 SERVICE_UNSUPPORTED_VERBS = {
     "start": "not a typed operation; Apache and the servers start with DwemerDistro",
     "stop": "not a typed operation; stopping a shared service affects every server",
