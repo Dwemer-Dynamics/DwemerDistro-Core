@@ -54,6 +54,22 @@ Uninstall permanently removes only the selected server's canonical files, retain
 
 `bin/ddistro_custom_mod` installs user-added PHP/PostgreSQL mod servers from public HTTPS repositories that ship a version 1 `dwemer-mod.json`. See [CUSTOM_MODS.md](CUSTOM_MODS.md) for the manifest contract and safety rules.
 
+## App services
+
+An app that the launcher installs outside the web servers (for example Mirthwood: Echoes) declares how the distro starts it with one root-owned `/etc/dwemerdistro/app-services.d/<id>.json`. `start_env` runs `ddistro_app_services start` after the application servers and `stop` at shutdown; Core names no app itself.
+
+```json
+{"schema_version": 1, "id": "example-app", "name": "Example App", "user": "root",
+ "runner": "/usr/bin/python3", "runner_args": ["-I", "-B"], "script": "/opt/example-app/runtime.py",
+ "probe_args": ["capabilities"], "start_args": ["web", "start"], "stop_args": ["web", "stop"]}
+```
+
+- In file name order, a service is skipped while `script` is not a file. `probe_args` (optional) runs quietly first and must succeed; `start_args` then runs and a failure prints a warning. `stop_args` (optional) errors are ignored.
+- Each command is the argument list `runner runner_args... script args...`, never a shell string, run as `user` (`root` or `dwemer`).
+- `runner` is `/usr/bin/python3`, `/bin/bash`, `/usr/bin/bash`, `/bin/sh`, `/usr/bin/sh`, or a root-owned executable only root can change.
+- The folder, every folder above it and each file must be root-owned and not group- or world-writable; links are not followed; files are at most 4 KB and at most 16 are read. `id` must equal the file name and match `^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`. An invalid file is skipped with a warning and never stops startup. `ddistro_app_services list` shows each file and why it was skipped.
+- This is separate from `/etc/dwemerdistro/services.d`, which registers services for `ddistro service restart`.
+
 ## Shared PHP security updates
 
 `bin/ensure_php_security` keeps the shared PHP runtime of the Debian release at or above its fixed version for CVE-2026-109618 and CVE-2026-109619: PHP 8.2 `8.2.35-1~deb12u1` from `bookworm-security` on Debian 12, and PHP 8.4 `8.4.27-1~deb13u1` from `trixie-security` on Debian 13. The examples below use the Debian 12 names; on Debian 13 read `8.4` for `8.2`.

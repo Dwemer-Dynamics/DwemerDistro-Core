@@ -236,6 +236,19 @@ RETIRED_SCRIPTS
     install -o root -g root -m 644 /home/dwemer/dwemerdistro/bin/ddistro_legacy_keys.sql /usr/local/lib/dwemerdistro/legacy_keys.sql || exit 1
     install -o root -g root -m 755 /home/dwemer/dwemerdistro/bin/install_assistant_runtime /usr/local/bin/install_assistant_runtime || exit 1
     install -o root -g root -m 755 /home/dwemer/dwemerdistro/bin/ddistro_mod_release.py /usr/local/bin/ddistro_mod_release.py || exit 1
+    # App services: start_env starts each root-owned /etc/dwemerdistro/app-services.d/<id>.json. Both are in
+    # place before /etc/start_env is replaced below, so the new start_env never runs without them.
+    install -o root -g root -m 755 /home/dwemer/dwemerdistro/bin/ddistro_app_services /usr/local/bin/ddistro_app_services || exit 1
+    install -d -o root -g root -m 755 /etc/dwemerdistro/app-services.d || exit 1
+    # Compatibility for launchers older than the Echoes descriptor change: start_env used to start an
+    # installed Mirthwood: Echoes itself, so an install without a descriptor gets the one the launcher now writes.
+    echoes_service=/etc/dwemerdistro/app-services.d/mirthwood-echoes.json
+    if [ -f /opt/mirthwood-echoes/current/echoes-runtime.py ] && [ ! -e "$echoes_service" ] && [ ! -L "$echoes_service" ]; then
+        echoes_descriptor=$(mktemp) || exit 1
+        printf '%s\n' '{"schema_version": 1, "id": "mirthwood-echoes", "name": "Mirthwood: Echoes", "user": "root", "runner": "/usr/bin/python3", "runner_args": ["-I", "-B"], "script": "/opt/mirthwood-echoes/current/echoes-runtime.py", "probe_args": ["capabilities"], "start_args": ["web", "start"], "stop_args": ["web", "stop"]}' > "$echoes_descriptor"
+        install -o root -g root -m 644 "$echoes_descriptor" "$echoes_service" || { rm -f "$echoes_descriptor"; exit 1; }
+        rm -f "$echoes_descriptor"
+    fi
     printf "${GREEN}[SUCCESS] Scripts successfully copied to /usr/local/bin/${NC}\n"
 else
     print_error "Error copying scripts to /usr/local/bin/"
