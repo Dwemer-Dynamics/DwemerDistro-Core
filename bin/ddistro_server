@@ -1240,22 +1240,110 @@ on_exit() {
     exit "$status"
 }
 
+# Connects a product whose registry entry declares global_keys to the Global API Keys socket; others are skipped.
+# The token path and schema come only from the root-owned registry. The product's own distro-product.json may
+# declare its providers; each must be in the installed key catalog, otherwise the registry list is used.
 global_keys_enroll() (
-    local helper=/usr/local/bin/ddistro_keys_api output status stage
-    [ -x "$helper" ] || { echo 'Global API Keys helper is not installed; update DwemerDistro first.' >&2; return 1; }
+    local helper=/usr/local/bin/ddistro_keys_api plan name token_path schema providers output status stage
+    plan=$(python3 -I - "$PRODUCTS_REGISTRY" "$PRODUCT" "$PRODUCT_ROOT/distro-product.json" <<'PY'
+import json, os, re, stat, sys
+
+registry, product, manifest = sys.argv[1:4]
+CATALOG = "/opt/dwemerdistro-keys/Core/ApiKeyManager/ApiKeyManager.php"
+MAX_PROVIDERS = 32
+
+
+def root_owned(path):
+    info = os.stat(path)
+    if info.st_uid != 0 or info.st_mode & 0o022:
+        raise ValueError(path + " must be owned by root and writable only by root")
+
+
+def provider_list(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_PROVIDERS or len(set(map(str, value))) != len(value) \
+            or not all(isinstance(p, str) and re.fullmatch(r"[a-z0-9_]{1,32}", p) for p in value):
+        raise ValueError(f"must list 1 to {MAX_PROVIDERS} distinct provider ids")
+    return value
+
+
+def declared_providers():
+    """The product's own provider list, or None when it declares none. Raises ValueError when it is unusable."""
+    try:
+        fd = os.open(manifest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("is not a regular file")
+        raw = handle.read(16385)
+    if len(raw) > 16384:
+        raise ValueError("is too large")
+    data = json.loads(raw)
+    if not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+        raise ValueError("needs schema_version 1")
+    if "global_keys" not in data:
+        return None
+    if not isinstance(data["global_keys"], dict) or "providers" not in data["global_keys"]:
+        raise ValueError("has no global_keys.providers list")
+    wanted = provider_list(data["global_keys"]["providers"])
+    try:
+        root_owned(CATALOG)
+        with open(CATALOG, encoding="utf-8") as handle:
+            block = re.search(r"const PROVIDERS = \[(.*?)\n\s*\];", handle.read(), re.S)
+    except (OSError, ValueError):
+        block = None
+    known = set(re.findall(r"^\s*'([a-z0-9_]{1,32})' =>", block.group(1), re.M)) if block else set()
+    if not known:
+        raise ValueError("cannot be checked because the Global API Keys provider catalog is unreadable")
+    unknown = [p for p in wanted if p not in known]
+    if unknown:
+        raise ValueError("names unknown providers: " + ", ".join(unknown))
+    return wanted
+
+
+try:
+    if registry.startswith("/usr/local/lib/"):
+        root_owned(registry)
+    with open(registry, encoding="utf-8") as handle:
+        entry = next(p for p in json.load(handle)["products"] if p["id"] == product)
+    if "global_keys" not in entry:
+        sys.exit(0)
+    name, path, schema = entry["name"], entry["global_keys"]["token_path"], entry["global_keys"]["schema"]
+    if not isinstance(name, str) or not re.fullmatch(r"[^\x00-\x1f\x7f]{1,64}", name) or not isinstance(path, str) \
+            or not re.fullmatch(r"/etc/[a-z0-9][a-z0-9-]{0,63}/[a-z0-9][a-z0-9._-]{0,63}\.json", path) \
+            or not isinstance(schema, str) or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,63}", schema):
+        raise ValueError("invalid global_keys entry")
+    providers = provider_list(entry["global_keys"]["providers"])
+except (OSError, ValueError, KeyError, TypeError, StopIteration) as error:
+    sys.exit(f"[WARN] The product registry has no usable global_keys entry for {product}: {error}")
+try:
+    providers = declared_providers() or providers
+except (OSError, ValueError, RecursionError) as error:
+    print(f"[WARN] {manifest} {error}; using the built-in provider list.", file=sys.stderr)
+print("\x1f".join((name, path, schema, ",".join(providers))))
+PY
+) || { info "$PRODUCT could not connect to Global API Keys."; return 1; }
+    [ -n "$plan" ] || return 0
+    IFS=$'\x1f' read -r name token_path schema providers <<< "$plan"
+    if [ ! -x "$helper" ]; then
+        echo 'Global API Keys helper is not installed; update DwemerDistro first.' >&2
+        info "$name could not connect to Global API Keys."
+        return 1
+    fi
     set +e
-    output=$("$helper" register reign --providers openrouter,nano_gpt,atlascloud,ollama_cloud,custom_openai,openai,google,groq | python3 -I -c '
+    output=$("$helper" register "$PRODUCT" --providers "$providers" | python3 -I -c '
 import json, os, pwd, re, secrets, stat, sys
+client, path, schema = sys.argv[1:4]
 raw = sys.stdin.buffer.read(4097)
 try:
     reg = json.loads(raw) if len(raw) <= 4096 else None
 except ValueError:
     reg = None
-if not isinstance(reg, dict) or reg.get("client") != "reign" or reg.get("socket") != "/mnt/wsl/dwemerdistro-keys/keys.sock" \
+if not isinstance(reg, dict) or reg.get("client") != client or reg.get("socket") != "/mnt/wsl/dwemerdistro-keys/keys.sock" \
         or not re.fullmatch(r"[A-Za-z0-9_-]{20,128}", str(reg.get("token"))) or not re.fullmatch(r"[0-9a-f]{16}", str(reg.get("stage"))):
     sys.exit("Global API Keys registration was refused or invalid.")
 print(reg["stage"], flush=True)
-directory, path = "/etc/reignserver", "/etc/reignserver/global-keys.json"
+directory = os.path.dirname(path)
 if not os.path.lexists(directory):
     os.mkdir(directory, 0o755)
 for parent in ("/etc", directory):
@@ -1265,14 +1353,14 @@ for parent in ("/etc", directory):
 if os.path.lexists(path):
     info = os.lstat(path)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != 0:
-        sys.exit("Existing global-keys.json is not a root-owned file; enrollment refused.")
+        sys.exit("Existing " + os.path.basename(path) + " is not a root-owned file; enrollment refused.")
 temp = path + "." + secrets.token_hex(8) + ".tmp"
 fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
 try:
     os.fchown(fd, 0, pwd.getpwnam("dwemer").pw_gid)
     os.fchmod(fd, 0o640)
     with os.fdopen(fd, "w") as handle:
-        json.dump({"schema": "reign-global-keys-v1", "client": "reign", "socket": reg["socket"], "token": reg["token"]}, handle)
+        json.dump({"schema": schema, "client": client, "socket": reg["socket"], "token": reg["token"]}, handle)
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temp, path)
@@ -1280,18 +1368,23 @@ finally:
     if os.path.lexists(temp):
         os.unlink(temp)
 print("stored")
-')
+' "$PRODUCT" "$token_path" "$schema")
     status=$?
     set -e
     stage=${output%%$'\n'*}
     if [ "$status" != 0 ] || [ "${output#*$'\n'}" != stored ]; then
-        [[ "$stage" =~ ^[0-9a-f]{16}$ ]] && { "$helper" discard reign --stage "$stage" >/dev/null || true; }
-        echo 'Reign could not connect to Global API Keys; any previous connection still works.' >&2
-        return 1
+        [[ "$stage" =~ ^[0-9a-f]{16}$ ]] && { "$helper" discard "$PRODUCT" --stage "$stage" >/dev/null || true; }
+        echo "$name could not connect to Global API Keys; any previous connection still works." >&2
+    elif ! "$helper" commit "$PRODUCT" --stage "$stage" >/dev/null; then
+        echo "$name stored the token but DwemerDistro did not confirm it." >&2
+    elif ! "$helper" ensure >/dev/null; then
+        echo "$name is connected, but the Global API Keys socket did not start." >&2
+    else
+        echo "$name is connected to Global API Keys."
+        return 0
     fi
-    "$helper" commit reign --stage "$stage" >/dev/null || { echo "Reign stored the token but DwemerDistro did not confirm it." >&2; return 1; }
-    "$helper" ensure >/dev/null || { echo 'Reign is connected, but the Global API Keys socket did not start.' >&2; return 1; }
-    echo 'Reign is connected to Global API Keys.'
+    info "$name could not connect to Global API Keys."
+    return 1
 )
 
 run_product_service() {
@@ -1303,8 +1396,7 @@ run_product_service() {
 }
 
 setup_product_service() {
-    [ -n "$PRODUCT_SERVICE_SCRIPT" ] || return 0
-    if [ "$PRODUCT" = reign ]; then
+    if [ "$PRODUCT" = reign ] && [ -n "$PRODUCT_SERVICE_SCRIPT" ]; then
         apt-get update -qq && apt-get install -y --no-install-recommends python3-venv acl libgssapi-krb5-2 ca-certificates curl || fail "Could not prepare Reign system packages."
         [ ! -L "$PRODUCT_ROOT" ] && [ ! -L "$PRODUCT_ROOT/data" ] && [ ! -L "$PRODUCT_ROOT/runtime" ] || fail "Redirected service directories are unsupported."
         for directory in "$PRODUCT_ROOT/data" "$PRODUCT_ROOT/runtime"; do
@@ -1319,8 +1411,8 @@ setup_product_service() {
         runuser -u "$APP_USER" -- mkdir -p "$PRODUCT_ROOT/data/campaigns" || fail "Campaign directory setup failed."
         runuser -u "$APP_USER" -- find -P "$PRODUCT_ROOT/data/campaigns" -xdev -type d -exec setfacl -m d:u::rwx,d:u:dwemer:rwx,d:g::---,d:o::--- {} + || fail "Campaign ACL repair failed."
         /usr/local/bin/install_dotnet_runtime sdk || fail "Could not prepare the .NET SDK."
-        global_keys_enroll || info "Reign could not connect to Global API Keys."
     fi
+    global_keys_enroll || true
     run_product_service setup
 }
 

@@ -69,7 +69,12 @@
       "branches": ["main", "dev", "unstable", "reign"],
       "vhost": "reign.conf",
       "port": 8089,
-      "service_script": "scripts/distro-service.sh"
+      "service_script": "scripts/distro-service.sh",
+      "global_keys": {
+        "token_path": "/etc/reignserver/global-keys.json",
+        "schema": "reign-global-keys-v1",
+        "providers": ["openrouter", "nano_gpt", "atlascloud", "ollama_cloud", "custom_openai", "openai", "google", "groq"]
+      }
     }
   ]
 }

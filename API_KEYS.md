@@ -163,8 +163,12 @@ Each check has a two-second connection timeout, five-second total HTTP timeout, 
 
 Local products (Reign, in this distro or in its own `ReignServer` distro) use global keys through one Unix
 socket at `/mnt/wsl/dwemerdistro-keys/keys.sock`, on WSL2's tmpfs shared by distros on the same kernel. Reign takes
-provider keys only from this store. When it runs here, the shared server manager handles enrollment during Reign install, update and repair. It registers a fresh `reign` token, stores it in `/etc/reignserver/global-keys.json`
-(root:dwemer 0640) and commits it, then starts the socket. A failure keeps the previous enrollment and only warns. There is no
+provider keys only from this store. When it runs here, the shared server manager handles enrollment during install, update and repair of any product whose
+registry entry has `global_keys` (today Reign). It registers a fresh token for the product id, stores it in the registry's `token_path`
+(Reign: `/etc/reignserver/global-keys.json`, root:dwemer 0640) and commits it, then starts the socket. The providers come from the
+product's `distro-product.json` (`{"schema_version":1,"global_keys":{"providers":[...]}}`, at most 32, each in the installed key
+catalog); a missing or invalid declaration uses the registry list. The token path and schema come only from the root-owned
+registry. A failure keeps the previous enrollment and only warns. There is no
 network listener, Windows exposure or interop. The directory must be root-owned and not group/other-writable or the
 server refuses to start; it never repairs an existing path.
 
