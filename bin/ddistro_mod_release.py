@@ -316,6 +316,9 @@ def apply_payload(stage, folder, receipt):
 def prepare_config_access(m, folder, manifest):
     """Prepare web/CLI access before migration; retain contents and an existing lock's inode."""
     relative_path = manifest["setup"]["config_path"]
+    if manifest["server_folder"] == manifest["id"] and os.path.dirname(relative_path) == "config":
+        m.prepare_direct_config(folder, manifest["id"], manifest["setup"])
+        return
     parent = os.path.dirname(os.path.join(folder, relative_path))
     if m.path_has_linked_part(parent) or not os.path.isdir(parent):
         raise ValueError("The private config directory is missing or linked.")
@@ -404,7 +407,7 @@ def command(manager, args):
                     raise ValueError("Server folder is already claimed.")
             elif not os.path.isdir(m.MOD_ROOT):
                 m.ensure_mod_root()
-            if os.path.lexists(folder) or m.database_exists(m.database_name_for(mod_id)):
+            if os.path.lexists(folder) or m.database_exists(m.database_name_for(mod_id, manifest["server_folder"])):
                 raise ValueError("Server folder or database already exists; nothing is adopted.")
         with tempfile.TemporaryDirectory(prefix="ddistro-release-") as temporary:
             os.chmod(temporary, 0o755)
@@ -427,7 +430,7 @@ def command(manager, args):
                     os.chown(folder, m.pwd_uid(m.APP_USER), m.group_id(m.WEB_GROUP))
                 entry = {"id": mod_id, "repository": doc["repository"], "local_source": False,
                          "folder": folder, "server_folder": manifest["server_folder"],
-                         "database": m.database_name_for(mod_id), "setup": manifest["setup"],
+                         "database": m.database_name_for(mod_id, manifest["server_folder"]), "setup": manifest["setup"],
                          "installed_at": m.now_utc(), "files": {}}
             release_record = {"tag": doc["version"], "descriptor_sha256": pin, "github_release_id": release_id}
             entry.update(install_mode="release", state="updating" if previous else "installing", operation_pid=os.getpid(),

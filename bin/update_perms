@@ -26,20 +26,29 @@ cd "$WEB_ROOT"
 
 # Custom mods keep the owners and modes ddistro_custom_mod sets: custom-mods/ is root:root 0755
 # and each mod folder is dwemer:www-data with no group write or world access. Leave custom-mods/
-# and every registered direct <Name>Server folder out of the changes below.
+# and every registered direct server folder out of the changes below.
 skip=( \( -path ./custom-mods )
 if [ -d "$CUSTOM_MOD_REGISTRY" ]; then
     while IFS= read -r folder; do
         [ -n "$folder" ] && skip+=( -o -path "./$folder" )
     done < <(python3 - "$CUSTOM_MOD_REGISTRY" <<'EOF'
-import json, os, re, sys
+import json, os, re, stat, sys
 for name in sorted(os.listdir(sys.argv[1])):
     try:
         with open(os.path.join(sys.argv[1], name), encoding="utf-8") as handle:
-            folder = json.load(handle).get("server_folder") or ""
+            info = os.fstat(handle.fileno())
+            entry = json.load(handle)
+            folder = entry.get("server_folder") or ""
     except (OSError, ValueError, AttributeError):
         continue
-    if re.fullmatch(r"[A-Z][A-Za-z0-9]{0,40}Server", folder):
+    if not isinstance(folder, str):
+        continue
+    if (re.fullmatch(r"[A-Z][A-Za-z0-9]{0,40}Server", folder)
+            or (re.fullmatch(r"[a-z][a-z0-9]{2,31}", folder) and name == folder + ".json"
+                and entry.get("id") == folder and entry.get("folder") == "/var/www/html/" + folder
+                and entry.get("database") == folder and stat.S_ISREG(info.st_mode)
+                and info.st_uid == 0 and not info.st_mode & 0o022
+                and not os.path.islink(os.path.join(sys.argv[1], name)))):
         print(folder)
 EOF
 )

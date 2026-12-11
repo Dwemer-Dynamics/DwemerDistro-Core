@@ -89,14 +89,17 @@ def load_products():
             if here == "/usr/local/bin" and (info.st_uid != 0 or info.st_mode & 0o022):
                 raise ValueError("must be owned by root and writable only by root")
             products = json.load(handle)["products"]
-        return {name for product in products for name in (product["id"], os.path.basename(product["root"]).lower())}
+        return ({name for product in products for name in (product["id"], os.path.basename(product["root"]).lower())},
+                {name.lower() for product in products for name in
+                 (product["database"], *product.get("aliases", []), os.path.basename(product.get("deployed_root", "")))})
     except (OSError, ValueError, KeyError, TypeError) as error:
         # The same [FAIL] line and exit 1 as main's ModError path, the only error format this tool prints.
         raise SystemExit(f"[FAIL] The product registry {path} is unusable: {error}")
 
 
 # IDs that name official products, their folders, or distro internals.
-RESERVED_IDS = load_products() | {
+PRODUCT_IDS, PRODUCT_NAMES = load_products()
+RESERVED_IDS = PRODUCT_IDS | {
     "chim", "dwemer", "dwemerdistro", "postgres",
     "template", "custom-mods", "html", "admin", "root", "www-data",
 }
@@ -247,7 +250,9 @@ def apply_display_metadata(entry, manifest):
             entry.pop(key, None)
 
 
-def database_name_for(mod_id):
+def database_name_for(mod_id, server_folder=""):
+    if server_folder and server_folder == mod_id:
+        return validate_server_folder(server_folder, mod_id)
     return "custom_" + mod_id.replace("-", "_")
 
 
@@ -260,11 +265,17 @@ def validate_mod_id(mod_id):
     return mod_id
 
 
-def validate_server_folder(name):
-    """A direct /var/www/html/<name> folder: <Letters/digits>Server, never an official or Kagrenac product name."""
+def validate_server_folder(name, mod_id=None):
+    """Validate a named server or a lowercase direct root, bound to the declared id when supplied."""
+    if isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9]{2,31}", name):
+        validate_mod_id(name)
+        if (mod_id is not None and name != mod_id) or name in PRODUCT_NAMES | {
+                "custom", "custommods", "example", "kagrenac", "template0", "template1", "icons", "cgi"}:
+            raise ModError("Lowercase server_folder must match its mod id and be available for a direct install.")
+        return name
     if not isinstance(name, str) or not SERVER_FOLDER_PATTERN.match(name):
-        raise ModError("Manifest server_folder must be 7-47 ASCII letters or digits, start with a capital "
-                       "letter and end in Server, such as CommonGroundServer.")
+        raise ModError("Manifest server_folder must be a capitalized name ending in Server "
+                       "or the exact lowercase alphanumeric mod id.")
     if name[:-len("Server")].lower() in RESERVED_IDS | {"example", "kagrenac", "custom", "custommods"}:
         raise ModError("Manifest server_folder is reserved by DwemerDistro.")
     return name
@@ -302,7 +313,7 @@ def parse_manifest(raw):
     # Optional; without it the mod keeps the custom-mods/<id> layout. Chosen only at first install.
     result["server_folder"] = ""
     if manifest.get("server_folder") is not None:
-        result["server_folder"] = validate_server_folder(manifest.get("server_folder"))
+        result["server_folder"] = validate_server_folder(manifest.get("server_folder"), result["id"])
 
     requirements = manifest.get("requirements")
     if not isinstance(requirements, dict) or set(requirements) != REQUIREMENT_KEYS:
@@ -550,7 +561,7 @@ def custom_port():
 def route_path(mod_id, server_folder=""):
     """The URL path of a mod: /<server_folder> for a direct root, else /custom-mods/<id>."""
     if server_folder:
-        return "/" + validate_server_folder(server_folder)
+        return "/" + validate_server_folder(server_folder, mod_id)
     return "/custom-mods/" + validate_mod_id(mod_id)
 
 
@@ -567,7 +578,7 @@ def mod_urls(mod_id, manifest):
 def entry_folder(entry):
     """The canonical folder of a registry entry: its validated server_folder under WEB_ROOT, else custom-mods/<id>."""
     if entry.get("server_folder"):
-        return WEB_ROOT + "/" + validate_server_folder(entry["server_folder"])
+        return WEB_ROOT + "/" + validate_server_folder(entry["server_folder"], entry["id"])
     return mod_folder(entry["id"])
 
 
@@ -621,9 +632,9 @@ def git_args(local_source):
             "-c", "core.symlinks=false", "-c", "submodule.recurse=false"] + allow
 
 
-def git(args, *, cwd=None, local_source=False, timeout=120, check=True, message="Git failed."):
+def git(args, *, cwd=None, local_source=False, timeout=120, check=True, message="Git failed.", input_bytes=None):
     result = run(git_args(local_source) + list(args), user=APP_USER, cwd=cwd, timeout=timeout,
-                 env_extra=GIT_ENV)
+                 env_extra=GIT_ENV, input_bytes=input_bytes)
     if check and result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
         raise ModError(message + (" " + redact(detail[0])[:200] if detail[0] else ""))
@@ -753,6 +764,13 @@ def read_entry(mod_id, include_unregistered=False):
         raise ModError(f"Registry entry for {mod_id} is unreadable.")
     if not isinstance(entry, dict) or entry.get("id") != mod_id:
         raise ModError(f"Registry entry for {mod_id} is unreadable.")
+    folder = entry.get("server_folder", "")
+    if isinstance(folder, str) and folder.islower():
+        validate_server_folder(folder, mod_id)
+        if entry.get("folder") != WEB_ROOT + "/" + folder or entry.get("database") != mod_id:
+            raise ModError(f"Registry folder or database for {mod_id} does not match its direct root.")
+    elif "database" in entry and not re.fullmatch(r"custom_[a-z0-9_]+", str(entry["database"])):
+        raise ModError(f"Registry database for {mod_id} is outside its registered scope.")
     if entry.get("state") == UNREGISTERED and not include_unregistered:
         raise ModError(f"Custom mod {mod_id} is not registered.")
     return entry
@@ -798,7 +816,7 @@ def read_commit_manifest(checkout, ref):
         raw = git(["show", f"{ref}:{prefix}{MANIFEST_NAME}"], cwd=checkout,
                   message=f"The repository has no {MANIFEST_NAME} at its root or under server/.")
     manifest = parse_manifest(raw.stdout)
-    if prefix and (manifest["schema_version"] != 2 or manifest["distribution"]["server"].get("root") != "server"):
+    if prefix and manifest["schema_version"] == 2 and manifest["distribution"]["server"].get("root") != "server":
         raise ModError("A nested manifest must declare a release package rooted at server/.")
     tree_ref = f"{ref}:server" if prefix else ref
     tree = git(["ls-tree", "-r", "-z", "--full-tree", tree_ref], cwd=checkout,
@@ -806,11 +824,53 @@ def read_commit_manifest(checkout, ref):
     paths = validate_tree(parse_ls_tree(tree), manifest)
     template = git(["show", f"{ref}:{prefix}{manifest['setup']['config_template']}"], cwd=checkout,
                    message="Could not read the config template.").stdout
-    render_config(template, manifest["setup"], "x" * 48, database_name_for(manifest["id"]))
+    render_config(template, manifest["setup"], "x" * 48, database_name_for(manifest["id"], manifest["server_folder"]))
     commit = git(["rev-parse", "--verify", ref + "^{commit}"], cwd=checkout).stdout.decode().strip()
     if not SHA_PATTERN.match(commit):
         raise ModError("Could not read the repository commit.")
+    if prefix and manifest["schema_version"] == 1:
+        manifest["source_subdir"] = "server"
     return manifest, paths, template, commit
+
+
+def fetch_server_projection(folder, source, local, branch, expected=None, ancestor=None):
+    """Export only the server history to the installed checkout. Keep the unified clone private."""
+    with tempfile.TemporaryDirectory(prefix="ddistro-server-source-") as scratch:
+        os.chown(scratch, pwd_uid(APP_USER), -1)
+        repo = scratch + "/repo"
+        clone = ["clone", "--quiet", "--no-local", "--no-checkout", "--single-branch", "--no-tags"]
+        if not local:
+            clone.append("--filter=blob:none")
+        git(clone + ["--branch", branch, "--", source, repo], local_source=local, timeout=CLONE_TIMEOUT)
+        manifest, _, _, revision = read_commit_manifest(repo, "HEAD")
+        if manifest.get("source_subdir") != "server" or (expected and expected != revision):
+            raise ModError("The reviewed server source changed. Check the repository again.")
+        if ancestor and (not SHA_PATTERN.fullmatch(ancestor) or
+                         git(["merge-base", "--is-ancestor", ancestor, revision], cwd=repo, check=False).returncode):
+            raise ModError("The source update is not a fast-forward. Nothing was updated.")
+        # subtree requires the prefix directory to exist, even with a no-checkout clone.
+        if run(["mkdir", "--", repo + "/server"], user=APP_USER).returncode:
+            raise ModError("Could not prepare the server projection.")
+        deployed = git(["subtree", "split", "--quiet", "--prefix=server", revision],
+                       cwd=repo, timeout=CLONE_TIMEOUT).stdout.decode().strip()
+        if not SHA_PATTERN.fullmatch(deployed):
+            raise ModError("Could not project the server revision.")
+        trees = git(["rev-parse", deployed + "^{tree}", revision + ":server"], cwd=repo).stdout.splitlines()
+        if len(trees) != 2 or trees[0] != trees[1]:
+            raise ModError("The projected tree differs from the reviewed server directory.")
+        if not local:
+            # A partial clone cannot serve a missing blob to the installed checkout. Fetch only
+            # objects reachable from the projected server history before exporting it.
+            objects = git(["rev-list", "--objects", "--missing=print", deployed], cwd=repo,
+                          timeout=CLONE_TIMEOUT).stdout.splitlines()
+            missing = [line[1:] for line in objects if re.fullmatch(rb"\?[0-9a-f]{40}", line)]
+            if missing:
+                git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--stdin", "origin"],
+                    cwd=repo, input_bytes=b"\n".join(missing) + b"\n", timeout=CLONE_TIMEOUT)
+        git(["update-ref", "refs/ddistro/server", deployed], cwd=repo)
+        git(["fetch", "--quiet", "--no-tags", repo, "+refs/ddistro/server:refs/remotes/origin/" + branch],
+            cwd=folder, local_source=True, timeout=CLONE_TIMEOUT)
+        return revision, deployed
 
 
 def inspect_repository(source, local_source, branch=None, policy_only=False):
@@ -829,7 +889,7 @@ def inspect_repository(source, local_source, branch=None, policy_only=False):
         raise ModError("Unexpected temporary folder.")
     try:
         repo = temp_root + "/repo"
-        depth = [] if local_source else ["--depth", "1"]
+        depth = [] if local_source else ["--depth", "1", "--filter=blob:none"]
         git(["clone", "--quiet", "--no-checkout", "--single-branch", "--no-tags", "--branch", head_branch]
             + depth + ["--", source, repo], local_source=local_source,
             timeout=CHECK_TIMEOUT, message="Could not download the repository.")
@@ -884,7 +944,7 @@ def preview_document(manifest, branch, commit, source, local, policy):
         "requirements": manifest["requirements"],
         "folder": entry_folder({"id": manifest["id"], "server_folder": server_folder}),
         "server_folder": server_folder,
-        "database": database_name_for(manifest["id"]),
+        "database": database_name_for(manifest["id"], server_folder),
         "dashboard_url": dashboard_url,
         "health_url": health_url,
         "registered": state == "registered",
@@ -894,7 +954,7 @@ def preview_document(manifest, branch, commit, source, local, policy):
     }
 
 
-# --- PostgreSQL (root, as the postgres superuser; names are validated custom_* only) -----
+# --- Database operations on validated custom mod names ---------------------------------
 
 def psql_value(sql):
     result = run(["psql", "-p", POSTGRES_PORT, "-d", "template1", "-XAtq", "-v", "ON_ERROR_STOP=1",
@@ -904,8 +964,16 @@ def psql_value(sql):
     return result.stdout.decode().strip()
 
 
+def validate_database_name(name):
+    if isinstance(name, str) and re.fullmatch(r"custom_[a-z0-9_]+", name):
+        return
+    if not isinstance(name, str) or not name.islower():
+        raise ModError("Unexpected custom mod database name.")
+    validate_server_folder(name, name)
+
+
 def database_exists(name):
-    assert re.match(r"^custom_[a-z0-9_]+\Z", name)
+    validate_database_name(name)
     return psql_value(f"SELECT 1 FROM pg_database WHERE datname = '{name}'") == "1"
 
 
@@ -916,7 +984,7 @@ def require_existing_role():
 
 
 def create_database(name):
-    assert re.match(r"^custom_[a-z0-9_]+\Z", name)
+    validate_database_name(name)
     result = run(["createdb", "-p", POSTGRES_PORT, "--maintenance-db=template1", "--owner=" + DATABASE_ROLE,
                   "--encoding=UTF8", "--locale=C", "--template=template0", name], user="postgres", timeout=60)
     if result.returncode != 0:
@@ -924,7 +992,7 @@ def create_database(name):
 
 
 def database_owner(name):
-    assert re.match(r"^custom_[a-z0-9_]+\Z", name)
+    validate_database_name(name)
     return psql_value("SELECT pg_get_userbyid(datdba) FROM pg_database "
                       f"WHERE datname = '{name}'")
 
@@ -1028,6 +1096,10 @@ def checked_folder(entry):
         raise ModError("The custom mod folder is missing or not a plain folder.")
     if os.path.realpath(folder) != folder:
         raise ModError("The custom mod folder path resolves through a link.")
+    if entry.get("server_folder") == entry["id"]:
+        require_safe_web_root()
+        if os.lstat(folder).st_uid != pwd_uid(APP_USER):
+            raise ModError("The registered direct folder is not owned by the app user.")
     return folder
 
 
@@ -1076,6 +1148,9 @@ def is_scoped_folder(folder):
         if parent == MOD_ROOT:
             return folder == mod_folder(name)
         if parent == WEB_ROOT:
+            if name.islower():
+                entry = read_entry(name)
+                return entry.get("server_folder") == name and entry.get("folder") == folder
             return name == validate_server_folder(name)
     except ModError:
         return False
@@ -1104,7 +1179,8 @@ def write_config_if_missing(folder, manifest, template, mod_id):
         return
     token = secrets.token_hex(24)
     SECRETS_TO_REDACT.append(token)
-    text = render_config(template, setup, token, database_name_for(mod_id))
+    server_folder = os.path.basename(folder) if os.path.dirname(folder) == WEB_ROOT else ""
+    text = render_config(template, setup, token, database_name_for(mod_id, server_folder))
     parent = os.path.dirname(config_path)
     if not os.path.isdir(parent):
         result = run(["mkdir", "-p", "--", parent], user=APP_USER)
@@ -1120,6 +1196,45 @@ def write_config_if_missing(folder, manifest, template, mod_id):
     os.chown(config_path, -1, group_id(WEB_GROUP), follow_symlinks=False)
     os.chmod(config_path, 0o640)
     ok("Created the private config with a new random token.")
+
+
+def prepare_direct_config(folder, mod_id, setup):
+    """Keep the standard private config writable by the dashboard and app across direct-root updates."""
+    directory, filename = os.path.split(setup["config_path"])
+    if folder != WEB_ROOT + "/" + mod_id or directory != "config":
+        return
+    validate_relative_path(filename, "setup.config_path")
+    try:
+        root = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            parent = os.open("config", os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+        finally:
+            os.close(root)
+    except OSError as error:
+        raise ModError("Could not open the private config directory.") from error
+    try:
+        uid, gid = pwd_uid(WEB_GROUP), group_id(APP_USER)
+        for name in (filename, filename + ".lock"):
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+            except FileNotFoundError:
+                if name.endswith(".lock"):
+                    continue
+                raise
+            try:
+                info_ = os.fstat(fd)
+                if not stat.S_ISREG(info_.st_mode) or info_.st_nlink != 1:
+                    raise ModError("The private config or lock is not a single regular file.")
+                os.fchown(fd, uid, gid)
+                os.fchmod(fd, 0o660)
+            finally:
+                os.close(fd)
+        os.fchown(parent, uid, gid)
+        os.fchmod(parent, 0o2770)
+    except OSError as error:
+        raise ModError("Could not prepare private dashboard config access.") from error
+    finally:
+        os.close(parent)
 
 
 def group_id(name):
@@ -1276,7 +1391,18 @@ def protect_project(mod_id):
 
 
 def protect_root(name):
-    protect_name(PROTECTED_ROOTS, read_protected_roots, MAX_PROTECTED_ROOTS, validate_server_folder(name), f"/{name}")
+    validate_server_folder(name)
+    if name.islower():
+        require_safe_web_root()
+        if os.path.lexists(WEB_ROOT + "/" + name):
+            entry = read_entry(name, include_unregistered=True)
+            if entry.get("server_folder") != name or checked_folder(entry) != WEB_ROOT + "/" + name:
+                raise ModError("The existing lowercase folder does not belong to this registered mod.")
+        else:
+            claim = server_folder_claims(name, name)
+            if claim:
+                raise ModError(claim)
+    protect_name(PROTECTED_ROOTS, read_protected_roots, MAX_PROTECTED_ROOTS, name, f"/{name}")
 
 
 def protect_name(path, reader, maximum, name, route):
@@ -1310,7 +1436,7 @@ def web_locations():
             entry = read_entry(file_name[:-5], include_unregistered=True)
             if not entry.get("server_folder"):
                 continue
-            folder = validate_server_folder(entry["server_folder"])
+            folder = validate_server_folder(entry["server_folder"], entry["id"])
         except ModError:
             continue
         roots.add(folder)
@@ -1710,7 +1836,7 @@ def command_install(args):
     mod_id = manifest["id"]
     server_folder = manifest["server_folder"]
     folder = entry_folder({"id": mod_id, "server_folder": server_folder})
-    database = database_name_for(mod_id)
+    database = database_name_for(mod_id, server_folder)
     state, previous = registry_state(mod_id, source, local)
     if state == "registered":
         raise ModError(f"A custom mod with id {mod_id} is already registered.")
@@ -1762,15 +1888,19 @@ def command_install(args):
         os.mkdir(folder, 0o750)
         os.chown(folder, pwd_uid(APP_USER), group_id(WEB_GROUP))
     info(f"Downloading {manifest['name']} from branch {branch}.")
-    clone = git(["clone", "--quiet", "--no-checkout", "--single-branch", "--no-tags", "--branch", branch,
-                 "--", source, folder], local_source=local, timeout=CLONE_TIMEOUT, check=False)
-    if clone.returncode != 0:
-        # Only the folder this run just created, holding only the partial download, is removed.
-        run(["rm", "-rf", "--", folder], timeout=300)
-        raise ModError("Could not download the repository. Nothing was installed.")
     try:
+        if manifest.get("source_subdir"):
+            git(["init", "--quiet", "--initial-branch", branch, folder])
+            git(["remote", "add", "origin", source], cwd=folder)
+            revision, deployed = fetch_server_projection(folder, source, local, branch, expected=commit)
+            entry.update(source_commit=revision, commit=deployed)
+            git(["update-ref", "HEAD", deployed], cwd=folder)
+        else:
+            git(["clone", "--quiet", "--no-checkout", "--single-branch", "--no-tags", "--branch", branch,
+                 "--", source, folder], local_source=local, timeout=CLONE_TIMEOUT,
+                message="Could not download the repository.")
         manifest2, _, template, commit2 = read_commit_manifest(folder, "HEAD")
-        if manifest2 != manifest or commit2 != commit:
+        if manifest2 != {k: v for k, v in manifest.items() if k != "source_subdir"} or commit2 != entry["commit"]:
             raise ModError("The repository changed during install. Check it again.")
         git(["checkout", "--quiet", "HEAD", "--", "."], cwd=folder, message="Could not unpack the repository.")
     except ModError:
@@ -1783,6 +1913,7 @@ def command_install(args):
         apply_permissions(folder)
         create_database(database)
         write_config_if_missing(folder, manifest, template, mod_id)
+        prepare_direct_config(folder, mod_id, manifest["setup"])
         run_setup_checks(folder, manifest)
         setup_web()
         healthy, message = check_health(mod_id, manifest, HEALTH_READY_TIMEOUT)
@@ -1956,7 +2087,8 @@ def switch_rollback(entry, folder, old_branch, old_commit, target, error, progre
         git(["checkout", "--quiet", "-B", old_branch, old_commit], cwd=folder,
             message="Could not return the code to the previous branch.")
         apply_permissions(folder)
-    except ModError as rollback_error:
+        prepare_direct_config(folder, entry["id"], entry["setup"])
+    except (ModError, OSError) as rollback_error:
         return {"state": "failed", "message": f"Switch to {target} failed: {error} {rollback_error} "
                                               "Choose Update to retry." + database_note}
     healthy, _ = check_health(entry["id"], {"dashboard_path": entry.get("dashboard_path", ""),
@@ -2000,13 +2132,24 @@ def update_checkout(entry, folder, source, local, branch, progress, expect_commi
         if (head.stdout.decode().strip() != entry["commit"]
                 or current.stdout.decode().strip() != entry["branch"]):
             raise ModError("The mod folder is not at its registered branch and commit. Nothing was changed.")
+    if entry.get("server_folder") == entry["id"] and database_exists(entry["database"]):
+        if database_owner(entry["database"]) != DATABASE_ROLE:
+            raise ModError("The registered dedicated database has a different owner. Nothing was updated.")
     backup(entry)
-    git(["fetch", "--quiet", "--no-tags", source, f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
-        cwd=folder, local_source=local, timeout=CLONE_TIMEOUT, message="Could not download the update.")
+    revision = None
+    if entry.get("source_commit"):
+        revision, expect_commit = fetch_server_projection(
+            folder, source, local, branch, expected=expect_commit,
+            ancestor=None if switching else entry["source_commit"])
+    else:
+        git(["fetch", "--quiet", "--no-tags", source, f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
+            cwd=folder, local_source=local, timeout=CLONE_TIMEOUT, message="Could not download the update.")
     incoming = f"refs/remotes/origin/{branch}"
     manifest, new_paths, template, commit = read_commit_manifest(folder, incoming)
     if manifest["schema_version"] == 2:
         raise ModError("This mod publishes release packages. Use the release installer to update it.")
+    if manifest.get("source_subdir"):
+        raise ModError("The registered source layout changed. Nothing was updated.")
     if expect_commit and commit != expect_commit:
         raise ModError(f"Branch {branch} changed after it was reviewed. Nothing was changed.")
     if manifest["id"] != entry["id"]:
@@ -2017,6 +2160,8 @@ def update_checkout(entry, folder, source, local, branch, progress, expect_commi
         # The registered root decides the denials, even while this manifest has no server_folder.
         check_served_paths(manifest, " Nothing was updated.")
     if manifest["server_folder"] != entry.get("server_folder", ""):
+        if manifest["server_folder"] == entry["id"] or entry.get("server_folder") == entry["id"]:
+            raise ModError("The update changes the dedicated folder and database declaration.")
         info(f"The repository declares server_folder {manifest['server_folder'] or '(none)'}; this install stays in "
              f"{entry['folder']}. Only migrate-root moves an installed mod.")
     # The validated commit, not the ref, is what lands, so a pinned update installs exactly the reviewed one.
@@ -2045,8 +2190,11 @@ def update_checkout(entry, folder, source, local, branch, progress, expect_commi
     progress["changed"] = True
     # Recorded now, so a later failure leaves the registry naming what is checked out and a pinned retry works.
     entry.update(commit=commit, branch=branch)
+    if revision:
+        entry["source_commit"] = revision
     apply_permissions(folder)
     write_config_if_missing(folder, manifest, template, entry["id"])
+    prepare_direct_config(folder, entry["id"], manifest["setup"])
     if not database_exists(entry["database"]):
         require_existing_role()
         create_database(entry["database"])
@@ -2151,6 +2299,8 @@ def command_migrate_root(args):
         drop_legacy_url(entry)
         return
     name = args["server_folder"]
+    if name.islower():
+        raise ModError("Lowercase direct folders require a fresh install with a dedicated database.")
     if entry.get("migration") is not None:
         entry = resume_move(entry, name)
         if entry is None:
@@ -2421,7 +2571,7 @@ def tombstone_problem(entry, mod_id):
         folder = entry_folder(entry)
     except ModError:
         folder = None
-    if entry.get("folder") != folder or entry.get("database") != database_name_for(mod_id):
+    if entry.get("folder") != folder or entry.get("database") != database_name_for(mod_id, entry.get("server_folder")):
         return "The removed custom mod record names an unexpected folder or database."
     branch = entry.get("branch") or ""
     if (not SHA_PATTERN.match(entry.get("commit") or "") or entry.get("unregistered_from") not in ("ready", "failed")
@@ -2488,7 +2638,7 @@ def restored_entry(entry, head, remote_commit, setup_present):
     previous = restored.pop("unregistered_from", None)
     if previous == "ready" and head == entry["commit"] and setup_present:
         message = "Restored with the installed version."
-        if remote_commit and remote_commit != head:
+        if remote_commit and remote_commit != entry.get("source_commit", head):
             message += " A newer version is available; choose Update to install it."
         restored.update(state="ready", message=message)
     else:
@@ -2524,6 +2674,8 @@ def status_entry(entry, check):
         # The old URL of a migrated mod, kept until its clients are rebuilt; dashboard_url is canonical.
         "legacy_url": (route_base(entry["id"]) + "/") if entry.get("legacy_route") else "",
     }
+    if entry.get("source_commit"):
+        document["source_commit"] = entry["source_commit"]
     document.update(asset_urls(entry))
     # The last checked author policy, read from the registry only: status never contacts the remote.
     document["branches"] = stored_policy(entry)

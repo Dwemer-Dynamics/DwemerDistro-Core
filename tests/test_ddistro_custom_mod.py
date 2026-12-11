@@ -215,6 +215,19 @@ class ManifestTests(unittest.TestCase):
         self.assertTrue(mod.is_scoped_folder(mod.WEB_ROOT + "/CommonGroundServer"))
         self.assertFalse(mod.is_scoped_folder(mod.WEB_ROOT + "/x/CommonGroundServer"))
 
+    def test_lowercase_direct_folder_requires_its_own_available_id(self):
+        direct = mod.parse_manifest(manifest(id="meadow", server_folder="meadow"))
+        self.assertEqual(mod.database_name_for(direct["id"], direct["server_folder"]), "meadow")
+        self.assertEqual(mod.database_name_for("meadow"), "custom_meadow")
+        self.assertEqual(mod.mod_urls("meadow", direct)[1], "http://127.0.0.1:19000/meadow/health.php")
+        for mod_id, folder in (("meadow", "orchard"), ("template1", "template1"), ("icons", "icons"),
+                               ("meadow", "../meadow"), ("field-mod", "field-mod")):
+            with self.assertRaises(mod.ModError):
+                mod.parse_manifest(manifest(id=mod_id, server_folder=folder))
+        for database in ("template0", "postgres", "other.name", "custom_unsafe-name"):
+            with self.assertRaises(mod.ModError):
+                mod.validate_database_name(database)
+
     def test_direct_roots_are_denied_everywhere_and_granted_by_exact_name(self):
         import re
         self.assertEqual(mod.web_site_text(19042, [], [], []), mod.web_site_text(19042))
@@ -611,6 +624,19 @@ class RegistryLifecycleTests(unittest.TestCase):
         self.assertEqual(missing["state"], "failed")
         failed = mod.restored_entry(mod.unregistered_entry(self.entry("installing")), "c" * 40, "c" * 40, True)
         self.assertEqual((failed["state"], failed["commit"]), ("failed", "c" * 40))
+
+    def test_lowercase_registry_binds_folder_and_database(self):
+        entry = dict(self.entry(), id="meadow", server_folder="meadow", database="meadow",
+                     folder=mod.WEB_ROOT + "/meadow")
+        mod.write_entry(entry)
+        self.assertEqual(mod.read_entry("meadow"), entry)
+        self.assertTrue(mod.is_scoped_folder(entry["folder"]))
+        self.assertFalse(mod.is_scoped_folder(mod.WEB_ROOT + "/orchard"))
+        for change in ({"database": "orchard"}, {"server_folder": "orchard"},
+                       {"folder": mod.WEB_ROOT + "/orchard"}, {"server_folder": ""}):
+            mod.write_entry(dict(entry, **change))
+            with self.assertRaises(mod.ModError):
+                mod.read_entry("meadow")
 
     def test_tampered_tombstone_is_not_restorable(self):
         for key, value in (("folder", "/var/www/html/HerikaServer"), ("database", "dwemer"),

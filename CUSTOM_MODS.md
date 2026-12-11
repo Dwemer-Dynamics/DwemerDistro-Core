@@ -200,7 +200,18 @@ A manifest with `"server_folder": "CommonGroundServer"` installs to
 `custom_<id>`, the registry entry, backups and every lifecycle command stay as above. Without
 the field nothing changes.
 
-- The name is 7-47 ASCII letters or digits, starts with a capital letter and ends in
+A lowercase alphanumeric id can also declare itself as its direct folder. For example,
+`"id": "meadow", "server_folder": "meadow"` requests `/meadow/` and the dedicated database
+`meadow`. Both names must be available for a fresh install. Updates retain that declaration.
+The standard private `config/config.php` and its lock stay writable by the dashboard and app.
+
+A branch repository may place the manifest and server files together under `server/` when
+there is no root manifest. Preview and `--expect-commit` use the source branch revision.
+Core checks out the projected server history and records its deployed `commit` alongside
+the original `source_commit`. A bundle that already exposes the server at its root follows
+the ordinary single-revision flow.
+
+- A capitalized folder name is 7-47 ASCII letters or digits, starts with a capital letter and ends in
   `Server`. Official and KAGRENAC product names (`HerikaServer`, `StobeServer`,
   `ExampleServer`, `KagrenacServer` and the rest of the reserved ids plus `Server`) are refused.
   Install refuses an existing entry of that name in any letter case and a name another
@@ -337,7 +348,7 @@ fields are rejected.
 | `setup.migrate_script` | Tracked `.php` script, safe to run repeatedly. It reads `config_path` and exits non-zero on failure. |
 | `setup.service_script` | Optional tracked `.sh` file (same path rules) that starts and stops the mod's own background worker. The only optional `setup` key. See [Mod services](#mod-services). |
 | `branches` | Optional `{"default": "main", "allowed": ["main", "dev", "unstable"]}`. At most 10 branch names; `default` must be in `allowed`. See below. |
-| `server_folder` | Optional `"<Name>Server"`: install directly in `/var/www/html/<Name>Server`. See [Direct server folders](#direct-server-folders). |
+| `server_folder` | Optional `"<Name>Server"` or the lowercase alphanumeric id: install directly in `/var/www/html/<Name>Server`. See [Direct server folders](#direct-server-folders). |
 | `assets` | Optional `{"icon": "...", "banner": "..."}`; either key may be left out. Each is a relative path (same rules as above) to a tracked `.png`, `.jpg`, or `.jpeg` file. URLs are not accepted. |
 
 Assets are recorded from the installed commit on install and on each successful update,
