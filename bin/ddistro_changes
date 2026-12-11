@@ -53,14 +53,17 @@ def load_products():
             products = json.load(handle)["products"]
         known = tuple(product["id"] for product in products)
         aliases = {alias: product["id"] for product in products for alias in product["aliases"]}
-        return known, aliases, None
+        roots = {product["id"]: product["root"] for product in products}
+        if not all(isinstance(root, str) and root.startswith("/") for root in roots.values()):
+            raise ValueError("each product needs an absolute root")
+        return known, aliases, roots, None
     except (OSError, ValueError, KeyError, TypeError) as error:
-        return (), {}, f"The product registry {path} is unusable: {error}"
+        return (), {}, {}, f"The product registry {path} is unusable: {error}"
 
 
+KNOWN_PRODUCTS, ALIASES, REGISTRY_ROOTS, REGISTRY_ERROR = load_products()
 # Only HerikaServer is editable so far; other products are refused rather than guessed.
-PRODUCT_ROOTS = {"herika": "/var/www/html/HerikaServer"}
-KNOWN_PRODUCTS, ALIASES, REGISTRY_ERROR = load_products()
+PRODUCT_ROOTS = {key: REGISTRY_ROOTS[key] for key in ("herika",) if key in REGISTRY_ROOTS}
 SCRATCH_USERS = ("ddagent", "dwemer")
 AGENT_USER = "ddagent"  # assistant runtime account; its group may search task folders (ASSISTANT_RUNTIME.md)
 TRAVERSE_MODE = 0o710

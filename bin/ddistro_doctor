@@ -4,16 +4,9 @@ set -u
 
 MODE="check"
 WEB_ROOT="/var/www/html"
-HERIKA_ROOT="$WEB_ROOT/HerikaServer"
-STOBE_ROOT="$WEB_ROOT/StobeServer"
-DIALECTIC_ROOT="$WEB_ROOT/DialecticServer"
 APP_USER="dwemer"
 WEB_USER="www-data"
 WEB_GROUP="www-data"
-BACKGROUND_PORT=12345
-DIALECTIC_BACKGROUND_PORT=12347
-HERIKA_UI_PORT=8081
-DIALECTIC_UI_PORT=8088
 XTTS_PORT=8020
 OMNIVOICE_PORT=8021
 PARAKEET_PORT=8022
@@ -23,10 +16,8 @@ POCKETTTS_LEGACY_PORT=8020
 POCKETTTS_DEDICATED_PORT=8024
 POCKETTTS_AUDIOCPP_PORT=8086
 POSTGRES_PORT=5432
-HERIKA_DATABASE="dwemer"
 HERIKA_DB_USER="dwemer"
 HERIKA_DB_PASSWORD="dwemer"
-STOBE_DATABASE="stobe"
 STOBE_DB_USER="dwemer"
 STOBE_DB_PASSWORD="dwemer"
 DOCTOR_BACKUP_ROOT="/home/dwemer/DwemerDistro-Backups/Doctor"
@@ -35,6 +26,78 @@ HERIKA_CLONE_SQL_PATH=""
 HERIKA_DB_UPDATE_RUNNER=""
 HERIKA_REQUIRED_CORE_TABLES=8
 HERIKA_MIN_RECOVERY_TABLES=50
+
+# Official product data comes from the registry ddistro_server reads. An installed copy reads only
+# the root-owned file; a checkout run reads the registry beside it. Each line is "<id>.<field>"
+# and its value; nothing is printed unless every product entry is valid.
+PRODUCTS_REGISTRY="/usr/local/lib/dwemerdistro/products.json"
+if [ "$(cd "$(dirname "$0")" && pwd -P)" != "/usr/local/bin" ]; then
+    PRODUCTS_REGISTRY="$(cd "$(dirname "$0")/.." && pwd -P)/etc/dwemerdistro-products.json"
+fi
+declare -A REGISTRY=()
+while IFS=$'\x1f' read -r registry_key registry_value; do
+    REGISTRY["$registry_key"]="$registry_value"
+done < <(python3 -I - "$PRODUCTS_REGISTRY" <<'PY'
+import json, os, re, sys
+
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as handle:
+        info = os.fstat(handle.fileno())
+        if path.startswith("/usr/local/lib/") and (info.st_uid != 0 or info.st_mode & 0o022):
+            raise ValueError("must be owned by root and writable only by root")
+        products = json.load(handle)["products"]
+    absolute_path = re.compile(r"(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+").fullmatch
+    sql_name = re.compile(r"[a-z_][a-z0-9_]*").fullmatch
+
+    def tcp_port(value):
+        return type(value) is int and 0 < value < 65536
+
+    lines = []
+    for product in products:
+        fields = {"root": product["root"], "database": product["database"], "port": product["port"],
+                  "background_port": product.get("background_port", ""),
+                  "health_path": product.get("health_path", ""),
+                  "doctor_core_table": product.get("doctor_core_table", ""),
+                  "log_dir": product.get("logs", {}).get("dir", "")}
+        if not re.fullmatch(r"[a-z][a-z0-9]*", str(product["id"])) or not absolute_path(str(fields["root"])) \
+                or not sql_name(str(fields["database"])) or not tcp_port(fields["port"]) \
+                or not (fields["background_port"] == "" or tcp_port(fields["background_port"])) \
+                or not (fields["health_path"] == "" or absolute_path(str(fields["health_path"]))) \
+                or not (fields["doctor_core_table"] == "" or sql_name(str(fields["doctor_core_table"]))) \
+                or not (fields["log_dir"] == "" or absolute_path(str(fields["log_dir"]))):
+            raise ValueError(f"product {product.get('id')!r} has an invalid entry")
+        lines += [f"{product['id']}.{key}\x1f{value}" for key, value in fields.items()]
+    print("\n".join(lines))
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    print(f"[FAIL] The product registry {path} is unusable: {error}", file=sys.stderr)
+    sys.exit(1)
+PY
+)
+HERIKA_ROOT="${REGISTRY[herika.root]:-}"
+HERIKA_DATABASE="${REGISTRY[herika.database]:-}"
+HERIKA_UI_PORT="${REGISTRY[herika.port]:-}"
+HERIKA_LOG_DIR="${REGISTRY[herika.log_dir]:-}"
+BACKGROUND_PORT="${REGISTRY[herika.background_port]:-}"
+STOBE_ROOT="${REGISTRY[stobe.root]:-}"
+STOBE_DATABASE="${REGISTRY[stobe.database]:-}"
+STOBE_CORE_TABLE="${REGISTRY[stobe.doctor_core_table]:-}"
+DIALECTIC_ROOT="${REGISTRY[dialectic.root]:-}"
+DIALECTIC_DATABASE="${REGISTRY[dialectic.database]:-}"
+DIALECTIC_UI_PORT="${REGISTRY[dialectic.port]:-}"
+DIALECTIC_LOG_DIR="${REGISTRY[dialectic.log_dir]:-}"
+DIALECTIC_BACKGROUND_PORT="${REGISTRY[dialectic.background_port]:-}"
+DIALECTIC_HEALTH_PATH="${REGISTRY[dialectic.health_path]:-}"
+DIALECTIC_CORE_TABLE="${REGISTRY[dialectic.doctor_core_table]:-}"
+for registry_value in "$HERIKA_ROOT" "$HERIKA_DATABASE" "$HERIKA_UI_PORT" "$HERIKA_LOG_DIR" "$BACKGROUND_PORT" \
+    "$STOBE_ROOT" "$STOBE_DATABASE" "$STOBE_CORE_TABLE" "$DIALECTIC_ROOT" "$DIALECTIC_DATABASE" \
+    "$DIALECTIC_UI_PORT" "$DIALECTIC_LOG_DIR" "$DIALECTIC_BACKGROUND_PORT" "$DIALECTIC_HEALTH_PATH" \
+    "$DIALECTIC_CORE_TABLE"; do
+    if [ -z "$registry_value" ]; then
+        printf '[FAIL] The product registry %s is missing a value the doctor needs.\n' "$PRODUCTS_REGISTRY" >&2
+        exit 1
+    fi
+done
 
 if [ -f /etc/dwemerdistro_services.conf ]; then
     # shellcheck disable=SC1091
@@ -995,7 +1058,7 @@ check_dialectic() {
 
     if have_cmd psql; then
         export PGPASSWORD=dwemer
-        if psql -h 127.0.0.1 -U dwemer -d dialectic -tAc "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='eventlog'" 2>/dev/null | grep -q 1; then
+        if psql -h 127.0.0.1 -U dwemer -d "$DIALECTIC_DATABASE" -tAc "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='$DIALECTIC_CORE_TABLE'" 2>/dev/null | grep -q 1; then
             ok "Dialectic database and core schema are available"
         else
             fail "Dialectic database or core schema is unavailable"
@@ -1019,7 +1082,7 @@ check_dialectic() {
         fi
     fi
 
-    if have_cmd curl && curl --fail --silent --max-time 5 "http://127.0.0.1:$DIALECTIC_UI_PORT/DialecticServer/health.php" >/dev/null 2>&1; then
+    if have_cmd curl && curl --fail --silent --max-time 5 "http://127.0.0.1:$DIALECTIC_UI_PORT$DIALECTIC_HEALTH_PATH" >/dev/null 2>&1; then
         ok "Dialectic health endpoint reports ready"
     else
         warn "Dialectic health endpoint is unavailable or degraded"
@@ -1036,7 +1099,7 @@ check_stobe() {
 
     if have_cmd psql; then
         export PGPASSWORD="$STOBE_DB_PASSWORD"
-        if psql -X -h 127.0.0.1 -p "$POSTGRES_PORT" -U "$STOBE_DB_USER" -d "$STOBE_DATABASE" -tAc "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='general_settings'" 2>/dev/null | grep -q 1; then
+        if psql -X -h 127.0.0.1 -p "$POSTGRES_PORT" -U "$STOBE_DB_USER" -d "$STOBE_DATABASE" -tAc "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='$STOBE_CORE_TABLE'" 2>/dev/null | grep -q 1; then
             ok "Stobe database and core schema are available"
         else
             fail "Stobe database or core schema is unavailable"
@@ -1126,7 +1189,7 @@ EOF
 scan_log_for_patterns() {
     local path="$1"
     local label="$2"
-    local pattern='Permission denied|fsockopen.*12345|main semaphore wait failed|wait loop break after 301 sec|Invalid JSON Output|LLM returned invalid output|Error, timeout|HTTP/1\.1 500|Background processor failed|shell_exec unavailable|start script missing'
+    local pattern='Permission denied|fsockopen.*'"$BACKGROUND_PORT"'|main semaphore wait failed|wait loop break after 301 sec|Invalid JSON Output|LLM returned invalid output|Error, timeout|HTTP/1\.1 500|Background processor failed|shell_exec unavailable|start script missing'
 
     if [ ! -f "$path" ]; then
         warn "$label log missing: $path"
@@ -1145,16 +1208,16 @@ scan_log_for_patterns() {
 
 check_recent_logs() {
     info "Scanning recent logs"
-    scan_log_for_patterns "$HERIKA_ROOT/log/chim.log" "Herika chim.log"
+    scan_log_for_patterns "$HERIKA_LOG_DIR/chim.log" "Herika chim.log"
     scan_log_for_patterns "$HERIKA_ROOT/log/service.log" "Herika service.log"
     scan_log_for_patterns "$HERIKA_ROOT/log/manager.log" "Herika manager.log"
     scan_log_for_patterns "$HERIKA_ROOT/log/relationship_worker.log" "Relationship worker"
     if [ -f "$STOBE_ROOT/log/db_update_runner.log" ]; then
         scan_log_for_patterns "$STOBE_ROOT/log/db_update_runner.log" "Stobe database bootstrap"
     fi
-    scan_log_for_patterns "$DIALECTIC_ROOT/log/dialectic.log" "Dialectic dialectic.log"
-    scan_log_for_patterns "$DIALECTIC_ROOT/log/service.log" "Dialectic service.log"
-    scan_log_for_patterns "$DIALECTIC_ROOT/log/manager.log" "Dialectic manager.log"
+    scan_log_for_patterns "$DIALECTIC_LOG_DIR/dialectic.log" "Dialectic dialectic.log"
+    scan_log_for_patterns "$DIALECTIC_LOG_DIR/service.log" "Dialectic service.log"
+    scan_log_for_patterns "$DIALECTIC_LOG_DIR/manager.log" "Dialectic manager.log"
     scan_log_for_patterns "$DIALECTIC_ROOT/log/db_update_runner.log" "Dialectic database bootstrap"
     scan_log_for_patterns "/var/log/apache2/error.log" "Apache error.log"
 }
