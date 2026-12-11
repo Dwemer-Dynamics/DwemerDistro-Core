@@ -20,6 +20,9 @@ PRODUCT_DEV_BRANCH="dev"
 PRODUCT_VHOST=""
 PRODUCT_PORT=""
 PRODUCT_SERVICE_SCRIPT=""
+PRODUCT_RUNTIME_EXECUTABLE=""
+PRODUCT_RUNTIME_VERSION_FILE=""
+PRODUCT_UNINSTALL_KEEPS_DATA=0
 PRODUCT_UNSTABLE=0
 PRODUCT_BACKUP=""
 # Official products come from one registry. An installed copy reads only the root-owned file;
@@ -251,8 +254,11 @@ try:
         fields = [product["id"], product["root"], product["database"], product["repository"],
                   product["production_branch"], product["development_branch"], product["vhost"],
                   str(int(product["port"])), product["service_script"],
+                  product.get("runtime_executable", ""), product.get("runtime_version_file", ""),
+                  "1" if product.get("uninstall_keeps_data", False) is True else "0",
                   "1" if "unstable" in product["branches"] else "0"]
-        if not re.fullmatch(r"[a-z][a-z0-9]*", fields[0]) or any(
+        if not isinstance(product.get("uninstall_keeps_data", False), bool) \
+                or not re.fullmatch(r"[a-z][a-z0-9]*", fields[0]) or any(
                 not isinstance(field, str) or re.search(r"[\x00-\x1f]", field) for field in fields):
             raise ValueError("invalid product entry")
         print("\x1f".join(fields))
@@ -275,7 +281,8 @@ select_product() {
     fi
     record="${REGISTRY_RECORDS[$PRODUCT]}"
     IFS=$'\x1f' read -r PRODUCT_ROOT PRODUCT_DATABASE PRODUCT_REPOSITORY PRODUCT_PRODUCTION_BRANCH \
-        PRODUCT_DEV_BRANCH PRODUCT_VHOST PRODUCT_PORT PRODUCT_SERVICE_SCRIPT unstable <<< "$record"
+        PRODUCT_DEV_BRANCH PRODUCT_VHOST PRODUCT_PORT PRODUCT_SERVICE_SCRIPT PRODUCT_RUNTIME_EXECUTABLE \
+        PRODUCT_RUNTIME_VERSION_FILE PRODUCT_UNINSTALL_KEEPS_DATA unstable <<< "$record"
     PRODUCT_UNSTABLE="$unstable"
 }
 
@@ -491,7 +498,7 @@ install_state() {
 
     if [ "$PRODUCT" = lorkhan ] && [ "$repo_state" = managed ] && { [ ! -f "$WEB_ROOT/LorkhanServer/index.php" ] || [ ! -e /etc/apache2/sites-enabled/lorkhanserver.conf ]; }; then
         printf 'needs-repair\n'
-    elif [ "$PRODUCT" = reign ] && [ "$repo_state" = managed ] && [ ! -x /var/www/html/ReignServer/runtime/current/ReignServer ]; then
+    elif [ -n "$PRODUCT_RUNTIME_EXECUTABLE" ] && [ "$repo_state" = managed ] && [ ! -x "$PRODUCT_ROOT/$PRODUCT_RUNTIME_EXECUTABLE" ]; then
         printf 'needs-repair\n'
     elif [ "$repo_state" = "managed" ] && [ "$db_state" != "absent" ]; then
         printf 'installed\n'
@@ -510,8 +517,8 @@ current_branch() {
 }
 
 current_version() {
-    if [ "$PRODUCT" = reign ] && [ -f /var/www/html/ReignServer/runtime/current/reign-linux-artifact.json ]; then
-        python3 -c 'import json; print(json.load(open("/var/www/html/ReignServer/runtime/current/reign-linux-artifact.json"))["version"])'
+    if [ -n "$PRODUCT_RUNTIME_VERSION_FILE" ] && [ -f "$PRODUCT_ROOT/$PRODUCT_RUNTIME_VERSION_FILE" ]; then
+        python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$PRODUCT_ROOT/$PRODUCT_RUNTIME_VERSION_FILE"
         return
     fi
     local candidate
@@ -812,7 +819,6 @@ bootstrap_database() {
         herika) bootstrap_herika ;;
         stobe) bootstrap_stobe ;;
         dialectic) bootstrap_dialectic ;;
-        reign) : ;;
     esac
 }
 
@@ -1389,9 +1395,12 @@ update_product() {
 }
 
 stop_product_processes() {
+    # A product that declares a service script stops through it, when its checkout still has it.
+    if [ -n "$PRODUCT_SERVICE_SCRIPT" ] && [ -f "$PRODUCT_ROOT/$PRODUCT_SERVICE_SCRIPT" ]; then
+        run_product_service stop
+    fi
     case "$PRODUCT" in
         lorkhan) service lorkhanserver-worker stop || fail 'Could not stop LORKHAN worker.' ;;
-        reign) [ ! -f "$PRODUCT_ROOT/$PRODUCT_SERVICE_SCRIPT" ] || run_product_service stop ;;
         herika)
             pkill -f "$PRODUCT_ROOT/service/start.sh" >/dev/null 2>&1 || true
             pkill -f "$PRODUCT_ROOT/service/manager.php" >/dev/null 2>&1 || true
@@ -1498,10 +1507,10 @@ uninstall_product() {
     remove_vhost
     if [ "$PRODUCT" = lorkhan ]; then
         info 'LORKHAN was disabled. Source, runtime, database, credentials, voices and playthroughs were retained. Use Repair to reactivate.'
-    elif [ "$PRODUCT" = reign ]; then
-        # current/ is a copy of a retained version; the retained versions stay.
+    elif [ "$PRODUCT_UNINSTALL_KEEPS_DATA" = 1 ]; then
+        # The product declares that uninstall only deactivates it; its service script owns what stays.
         run_product_service deactivate
-        info "Reign checkout, database, campaigns, credentials, portraits and previous runtimes were retained. Use Repair to reactivate."
+        info "$PRODUCT checkout, database and data were retained. Use Repair to reactivate."
     else
         drop_product_database
         safe_remove_product_root
