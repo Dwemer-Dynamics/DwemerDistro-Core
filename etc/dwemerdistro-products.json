@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "products": [
+    {
+      "id": "herika",
+      "name": "CHIM (HerikaServer)",
+      "aliases": ["chim", "skyrim"],
+      "root": "/var/www/html/HerikaServer",
+      "database": "dwemer",
+      "repository": "https://github.com/Dwemer-Dynamics/HerikaServer.git",
+      "production_branch": "aiagent",
+      "development_branch": "dev",
+      "branches": ["main", "dev", "aiagent"],
+      "vhost": "",
+      "port": 8081,
+      "service_script": ""
+    },
+    {
+      "id": "lorkhan",
+      "name": "LorkhanServer",
+      "aliases": [],
+      "root": "/opt/dwemerdistro/sources/LorkhanServer",
+      "database": "lorkhan",
+      "repository": "https://github.com/Dwemer-Dynamics/LorkhanServer.git",
+      "production_branch": "lorkhan",
+      "development_branch": "dev",
+      "branches": ["main", "dev", "unstable", "lorkhan"],
+      "vhost": "lorkhanserver.conf",
+      "port": 8090,
+      "service_script": ""
+    },
+    {
+      "id": "stobe",
+      "name": "Stobe (StobeServer)",
+      "aliases": ["kenshi"],
+      "root": "/var/www/html/StobeServer",
+      "database": "stobe",
+      "repository": "https://github.com/Dwemer-Dynamics/StobeServer.git",
+      "production_branch": "stobe",
+      "development_branch": "dev",
+      "branches": ["main", "dev", "stobe"],
+      "vhost": "stobe.conf",
+      "port": 8083,
+      "service_script": ""
+    },
+    {
+      "id": "dialectic",
+      "name": "Dialectic (DialecticServer)",
+      "aliases": ["fnv", "ttw"],
+      "root": "/var/www/html/DialecticServer",
+      "database": "dialectic",
+      "repository": "https://github.com/Dwemer-Dynamics/DialecticServer.git",
+      "production_branch": "dialectic",
+      "development_branch": "dev",
+      "branches": ["main", "dev", "dialectic"],
+      "vhost": "dialectic.conf",
+      "port": 8088,
+      "service_script": ""
+    },
+    {
+      "id": "reign",
+      "name": "Reign (ReignServer)",
+      "aliases": ["bannerlord"],
+      "root": "/var/www/html/ReignServer",
+      "database": "reign",
+      "repository": "https://github.com/Dwemer-Dynamics/ReignServer.git",
+      "production_branch": "reign",
+      "development_branch": "dev",
+      "branches": ["main", "dev", "unstable", "reign"],
+      "vhost": "reign.conf",
+      "port": 8089,
+      "service_script": "scripts/distro-service.sh"
+    }
+  ]
+}
