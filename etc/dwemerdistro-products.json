@@ -16,6 +16,7 @@
                "files": ["chim.log", "output_from_llm.log", "output_to_plugin.log", "context_sent_to_llm.log", "debugStream.log", "minai.log", "vision.log"]},
       "vhost": "",
       "port": 8081,
+      "background_port": 12345,
       "service_script": "",
       "apache_error_log": "error.log"
     },
@@ -56,6 +57,7 @@
                "files": ["stobe.log", "stobeserver.log", "stobe_import.log", "output_from_llm.log", "context_sent_to_llm.log"]},
       "vhost": "stobe.conf",
       "port": 8083,
+      "doctor_core_table": "general_settings",
       "service_script": ""
     },
     {
@@ -73,6 +75,9 @@
                "files": ["dialectic.log", "service.log", "manager.log", "monitor.log", "output_from_llm.log", "output_from_llm_fast.log", "output_to_plugin.log", "context_sent_to_llm.log", "context_sent_to_llm_fast.log", "debugStream.log"]},
       "vhost": "dialectic.conf",
       "port": 8088,
+      "background_port": 12347,
+      "health_path": "/DialecticServer/health.php",
+      "doctor_core_table": "eventlog",
       "service_script": "",
       "apache_error_log": "dialectic_error.log",
       "update_last": true,
