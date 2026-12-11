@@ -350,8 +350,33 @@ class ExternalEngine(unittest.TestCase):
         self.assertTrue(line.startswith(b'{"id":7,"result":{"success":true,"contentItems":[{"type":"inputText"'))
         self.assertNotIn(b'"id":7', self.client.getvalue())
 
+    def test_web_client_tools_are_declared_and_relayed_to_the_client(self):
+        broker = agent.Broker(types.SimpleNamespace(stdin=self.server), None, self.client, self.threads,
+                              client_kind="web")
+        tool = {"name": "sql_read", "description": "Reads rows.", "inputSchema": {"type": "object", "properties": {}}}
+        broker._handle_client(json.dumps({"method": agent.CLIENT_MANIFEST_METHOD, "params": {
+            "revision": 2, "tools": [tool], "instructions": "Use sql_read."}}).encode())
+        broker._handle_client(json.dumps({"method": agent.CLIENT_MANIFEST_METHOD, "params": {
+            "revision": 3, "tools": [], "instructions": ""}}).encode())  # set once; a second manifest changes nothing
+        broker._handle_client(b'{"id":1,"method":"initialize","params":{"capabilities":{"ddistroActions":["service_control"]}}}')
+        broker._handle_client(b'{"id":2,"method":"thread/start","params":{}}')
+        start = [json.loads(line) for line in self.server.getvalue().splitlines()][-1]["params"]
+        self.assertEqual([spec["name"] for spec in start["dynamicTools"]], ["ddistro_read", "sql_read"])
+        self.assertTrue(start["developerInstructions"].endswith("App instructions:\nUse sql_read."))
+        broker._inspect_server(json.dumps({"id": 9, "method": "item/tool/call", "params": {
+            "threadId": "codex-thread", "turnId": "t", "callId": "c", "tool": "sql_read",
+            "arguments": {"sql": "SELECT 1"}}}).encode())
+        relayed = self.wait_for(lambda m: m.get("method") == agent.CLIENT_TOOL_CALL_METHOD)
+        self.assertEqual(relayed["params"]["arguments"], {"sql": "SELECT 1"})
+        broker._handle_client(json.dumps({"id": relayed["id"], "result": {"success": True, "text": "1 row"}}).encode())
+        answer = json.loads(self.server.getvalue().splitlines()[-1])
+        self.assertEqual(answer, {"id": 9, "result": {"success": True, "contentItems": [{"type": "inputText", "text": "1 row"}]}})
+        # A web session never negotiates a Launcher engine or broker method.
+        broker._handle_client(b'{"id":3,"method":"ddistro/action/decide","params":{}}')
+        self.assertIn("error", self.reply(3))
 
-SECRET = "sk-or-v1-fixture-NOT-A-REAL-KEY-0123456789"
+
+SECRET ="sk-or-v1-fixture-NOT-A-REAL-KEY-0123456789"
 KEY_ID = "3074ec1c-0000-4000-8000-000000000001"
 OTHER_KEY = "773ff307-0000-4000-8000-000000000002"
 
@@ -856,12 +881,14 @@ class ExternalReservation(unittest.TestCase):
         class Stop(Exception):
             pass
         stopped = []
-        def worker(name, external, age):
-            return types.SimpleNamespace(active=True, external=external, jobs=set(), queued=False, attached=True,
+        def worker(name, external, age, attached=True):
+            return types.SimpleNamespace(active=True, external=external, jobs=set(), queued=False, attached=attached,
                                          last=api.time.monotonic() - age,
                                          interrupt_external=lambda: stopped.append(name))
+        # An API-run OpenRouter turn has no Launcher relay polling it, so it is never silent.
         self.app.sessions = {"silent": worker("silent", True, api.EXTERNAL_SILENCE + 5),
-                             "polling": worker("polling", True, 1), "codex": worker("codex", False, 999)}
+                             "polling": worker("polling", True, 1), "codex": worker("codex", False, 999),
+                             "api": worker("api", True, 999, attached=False)}
         with patch.object(api.time, "sleep", side_effect=[None, Stop()]):
             with self.assertRaises(Stop):
                 self.app.reap_idle()

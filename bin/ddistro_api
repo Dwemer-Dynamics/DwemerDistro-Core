@@ -50,6 +50,9 @@ TERMINAL = ("completed", "failed", "cancelled", "outcome_unknown")
 EXTERNAL_ENGINE_REVISION = 2
 EXTERNAL_TURN_START = "ddistro/external/turn/start"
 EXTERNAL_SILENCE = 60
+# Broker-only web client methods (ddistro_agent CLIENT_MANIFEST_METHOD and CLIENT_TOOL_CALL_METHOD).
+CLIENT_MANIFEST = "ddistro/client/manifest"
+CLIENT_TOOL_CALL = "ddistro/client/tool/call"
 # Web clients (register --kind web, ASSISTANT_API.md "Web operations") also get the typed distro operations: Core's
 # trusted `ddistro operations targets|preview|apply`, run exactly as the broker runs ddistro (run_ddistro). The client
 # shows the preview summary to its user and applies only that receipt and plan hash. No model runs for this path.
@@ -79,6 +82,25 @@ WEB_ERRORS = {
 # Web client token files live only here (root:group 0750), one <name>.token each (root:group 0640).
 TOKEN_DIR = "/etc/dwemerdistro/assistant-clients"
 TOKEN_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}\.token\Z")
+# Web client tools (ASSISTANT_API.md "Web assistant"): the client posts its tool manifest; the broker relays each call
+# back here and this supervisor POSTs it to the client's callback, which only root sets (ddistro_api callback): a
+# loopback port and a fixed path, never a URL from the client. The client authenticates the call with its own token,
+# read from its root-readable token file (Core stores only digests).
+CALLBACK_PATH = re.compile(r"^/[A-Za-z0-9._~/-]{0,255}\Z")
+CALLBACK_TOKEN_HEADER = "X-DwemerDistro-Token"
+CALLBACK_WAIT = 180  # Codex 0.163 waited 240 s for a dynamic tool answer in the feasibility probe
+CALLBACK_REPLY = 256 * 1024
+# A web request may queue longer than a game chat one: the client shows that it waits.
+WEB_QUEUE_WAIT = 600
+QUEUE_WAIT = 120
+# The Launcher's engine choice for web clients (POST /v1/launcher/engine). Claude runs only inside the Launcher.
+ENGINES = ("codex", "openrouter", "claude")
+ENGINE_MESSAGES = {
+    "claude": "The DwemerDistro assistant is set to Claude, which runs only inside the DwemerDistro Launcher. Open "
+              "the Launcher's assistant and choose ChatGPT or OpenRouter to use it from here.",
+    "openrouter": "The DwemerDistro assistant is set to OpenRouter, but no OpenRouter key or model is chosen. Open "
+                  "the Launcher's assistant, choose OpenRouter and select a key.",
+}
 
 
 class ApiError(Exception):
@@ -127,8 +149,19 @@ class Store:
             idem TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL, answer TEXT NOT NULL DEFAULT '',
             UNIQUE(client,idem));
         """)
-        if "kind" not in {row["name"] for row in self.db.execute("PRAGMA table_info(clients)").fetchall()}:
-            self.db.execute("ALTER TABLE clients ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'")
+        # web_threads: a web conversation's thread per engine and tool revision; web_messages: a web request's message
+        # for the Launcher's history (bounded by the request retention); settings: the Launcher's engine choice.
+        self.db.executescript("""
+          CREATE TABLE IF NOT EXISTS web_threads(conversation TEXT PRIMARY KEY, engine TEXT NOT NULL,
+            thread TEXT NOT NULL, tool_revision INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS web_messages(request TEXT PRIMARY KEY, message TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        """)
+        columns = {row["name"] for row in self.db.execute("PRAGMA table_info(clients)").fetchall()}
+        for column, ddl in (("kind", "kind TEXT NOT NULL DEFAULT 'chat'"), ("token_file", "token_file TEXT"),
+                            ("callback", "callback TEXT"), ("manifest", "manifest TEXT")):
+            if column not in columns:
+                self.db.execute("ALTER TABLE clients ADD COLUMN " + ddl)
         self.db.commit()
 
     def rows(self, sql, args=()):
@@ -146,6 +179,8 @@ class Session:
     """One task-scoped broker worker; only the supervisor lends its singleton lock descriptor."""
     def __init__(self, app, conversation):
         self.app, self.conversation = app, conversation
+        # A web session's engine and tool manifest (App.session) are fixed for its life: a change needs a new worker.
+        self.engine, self.manifest = "codex", None
         self.lock = threading.Condition(threading.RLock())
         self.write_lock = threading.Lock()
         self.events = collections.deque()
@@ -205,7 +240,7 @@ class Session:
                 self.lock.wait(min(1, deadline - time.monotonic()))
             reply = self.responses.pop(key)
         if "error" in reply:
-            if method == "turn/start":
+            if method in ("turn/start", EXTERNAL_TURN_START):
                 self.turn_done, self.final_state = True, "failed"
                 self.finish_if_safe()
             raise ApiError(409, "runtime_refused")
@@ -229,6 +264,9 @@ class Session:
                     raise ValueError("large event")
                 message = json.loads(line)
                 method, params = message.get("method"), message.get("params") or {}
+                if method == CLIENT_TOOL_CALL and "id" in message:
+                    threading.Thread(target=self.app.client_tool, args=(self, message), daemon=True).start()
+                    continue
                 with self.lock:
                     if str(message.get("id", "")).startswith("api:"):
                         self.responses[message["id"]] = message
@@ -324,8 +362,9 @@ class App:
                 idle = [session for session in self.sessions.values()
                         if not session.active and not session.jobs and not session.queued and not session.attached
                         and time.monotonic() - session.last > 900]
+                # Only a Launcher-run turn has a relay that polls; an API-run turn (no Launcher attached) is never silent.
                 silent = [session for session in self.sessions.values()
-                          if session.active and getattr(session, "external", False)
+                          if session.active and getattr(session, "external", False) and session.attached
                           and time.monotonic() - session.last > EXTERNAL_SILENCE]
             for session in silent:
                 session.interrupt_external()
@@ -339,15 +378,20 @@ class App:
             raise ApiError(404, "not_found")
         return rows[0]
 
-    def session(self, conversation):
+    def session(self, conversation, engine="codex", manifest=None):
         with self.session_gate:
             with self.lock:
                 if self.stopping:
                     raise ApiError(503, "service_stopping")
                 key = conversation["id"]
                 existing = self.sessions.get(key)
-                if existing and not existing.closed:
+                if existing and not existing.closed and (
+                        getattr(existing, "engine", "codex"), getattr(existing, "manifest", None)) == (engine, manifest):
                     return existing
+            if existing and not existing.closed:
+                # Another engine or tool manifest: the worker's negotiation is fixed, so it is replaced when idle.
+                existing.close()
+            with self.lock:
                 for old_key, old in list(self.sessions.items()):
                     if old.closed:
                         del self.sessions[old_key]
@@ -362,6 +406,7 @@ class App:
                 if len(self.sessions) >= MAX_SESSIONS:
                     raise ApiError(429, "session_limit")
                 self.sessions[key] = Session(self, conversation)
+                self.sessions[key].engine, self.sessions[key].manifest = engine, manifest
                 return self.sessions[key]
 
     def release(self, session):
@@ -370,7 +415,7 @@ class App:
                 self.current = None
             self.lock.notify_all()
 
-    def reserve(self, session, request_id=None, cancellable=False):
+    def reserve(self, session, request_id=None, cancellable=False, wait=QUEUE_WAIT):
         with self.lock:
             if self.stopping or session.closed:
                 raise ApiError(503, "session_closed")
@@ -381,7 +426,7 @@ class App:
             ticket = object()
             self.queue.append(ticket)
             try:
-                deadline = time.monotonic() + 120
+                deadline = time.monotonic() + wait
                 while self.current is not None or self.queue[0] is not ticket:
                     if self.stopping or session.closed:
                         raise ApiError(503, "session_closed")
@@ -414,14 +459,95 @@ class App:
         finally:
             session.queued = False
 
+    def engine_preference(self):
+        """The Launcher's engine choice for web clients: {engine, model?, keyId?}; Codex until one is saved."""
+        rows = self.store.rows("SELECT value FROM settings WHERE key='engine'")
+        try:
+            document = json.loads(rows[0]["value"]) if rows else {}
+        except ValueError:
+            document = {}
+        return document if isinstance(document, dict) and document.get("engine") in ENGINES else {"engine": "codex"}
+
+    def client_manifest(self, client):
+        rows = self.store.rows("SELECT manifest FROM clients WHERE id=? AND kind='web'", (client,))
+        if not rows or not rows[0]["manifest"]:
+            return {"revision": 0, "tools": [], "instructions": ""}
+        return json.loads(rows[0]["manifest"])
+
+    def web_thread(self, session, conversation):
+        """Starts or resumes the web conversation's thread for this session's engine and tool revision. Codex locks
+        a thread's tools at thread/start, so a new tool revision (or engine) starts a new thread."""
+        rows = self.store.rows("SELECT * FROM web_threads WHERE conversation=?", (conversation["id"],))
+        known = rows[0] if rows and (rows[0]["engine"], rows[0]["tool_revision"]) == (
+            session.engine, session.manifest["revision"]) else None
+        if session.engine == "openrouter":
+            if known:
+                thread = session.rpc("ddistro/external/thread/resume", {"threadId": known["thread"]})["threadId"]
+            else:
+                thread = session.rpc("ddistro/external/thread/start", {"engine": "openrouter"})["threadId"]
+        else:
+            method = "thread/resume" if known else "thread/start"
+            result = session.rpc(method, {"threadId": known["thread"], "excludeTurns": True} if known else {})
+            thread = result["thread"]["id"]
+            session.thread = thread
+            self.store.write("UPDATE conversations SET thread=? WHERE id=?", (thread, conversation["id"]))
+        self.store.write("INSERT OR REPLACE INTO web_threads VALUES(?,?,?,?)",
+                         (conversation["id"], session.engine, thread, session.manifest["revision"]))
+        return thread
+
+    def client_tool(self, session, message):
+        """Answers one relayed web tool call from the client's root-registered loopback callback, with the Core
+        conversation and request ids so the client can tie it to its open turn. Never raises; a failure is the
+        tool's error result for the model."""
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        conversation = session.conversation
+        result = {"success": False, "text": json.dumps({"ok": False, "error": {
+            "code": "app_unavailable", "message": "The app did not answer this tool call."}})}
+        try:
+            rows = self.store.rows("SELECT callback, token_file FROM clients WHERE id=? AND kind='web'",
+                                   (conversation["client"],))
+            callback = json.loads(rows[0]["callback"]) if rows and rows[0]["callback"] else None
+            if callback:
+                token = read_token(rows[0]["token_file"] or TOKEN_DIR + "/" + conversation["client"] + ".token")
+                body = json.dumps({"conversation": conversation["id"], "request": session.request_id,
+                                   "call": params.get("callId"), "tool": params.get("tool"),
+                                   "arguments": params.get("arguments")}, ensure_ascii=True)
+                connection = http.client.HTTPConnection("127.0.0.1", callback["port"], timeout=CALLBACK_WAIT)
+                try:
+                    # Its own header: web servers commonly withhold Authorization from FastCGI scripts.
+                    connection.request("POST", callback["path"], body, {
+                        CALLBACK_TOKEN_HEADER: token, "Content-Type": "application/json"})
+                    reply = connection.getresponse()
+                    data = reply.read(CALLBACK_REPLY + 1)
+                finally:
+                    connection.close()
+                document = json.loads(data) if reply.status == 200 and len(data) <= CALLBACK_REPLY else None
+                if isinstance(document, dict) and isinstance(document.get("text"), str):
+                    result = {"success": document.get("success") is True, "text": document["text"]}
+        except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException, ApiError):
+            pass
+        with contextlib.suppress(ApiError, OSError):
+            session.send({"id": message["id"], "result": result})
+
     def game_turn(self, conversation, request_id, text, context):
         session = None
         submitted = False
         reserved = False
+        web = conversation.get("kind") == "web"
         try:
-            session = self.session(conversation)
+            preference = self.engine_preference() if web else {"engine": "codex"}
+            engine = preference["engine"]
+            if web and (engine == "claude" or engine == "openrouter" and not (
+                    preference.get("model") and preference.get("keyId"))):
+                # A clear answer instead of a model run the user cannot see or fix from the app.
+                self.store.write("UPDATE requests SET state='failed', answer=? WHERE id=? AND state='queued'",
+                                 (ENGINE_MESSAGES[engine], request_id))
+                return
+            manifest = self.client_manifest(conversation["client"]) if web else None
+            session = self.session(conversation, engine, manifest)
             session.queued = True
-            self.reserve(session, request_id)
+            session.external = engine == "openrouter"
+            self.reserve(session, request_id, wait=WEB_QUEUE_WAIT if web else QUEUE_WAIT)
             reserved = True
             rows = self.store.rows("SELECT state FROM requests WHERE id=?", (request_id,))
             if rows[0]["state"] == "cancelled":
@@ -433,17 +559,32 @@ class App:
                 self.release(session)
                 return
             if not getattr(session, "initialized", False):
-                session.rpc("initialize", {"clientInfo": {"name": "ddistro-api", "version": "1"}, "capabilities": {"experimentalApi": True}})
+                capabilities = {"experimentalApi": True}
+                if engine == "openrouter":
+                    capabilities["ddistroEngine"] = "openrouter"
+                if web:
+                    # Before initialize; the broker takes the manifest once and only from this supervisor.
+                    session.send({"method": CLIENT_MANIFEST, "params": manifest})
+                session.rpc("initialize", {"clientInfo": {"name": "ddistro-api", "version": "1"}, "capabilities": capabilities})
                 session.send({"method": "initialized", "params": {}})
                 session.initialized = True
-                method = "thread/resume" if session.thread else "thread/start"
-                params = {"threadId": session.thread, "excludeTurns": True} if session.thread else {}
-                result = session.rpc(method, params)
-                session.thread = result["thread"]["id"]
-                self.store.write("UPDATE conversations SET thread=? WHERE id=?", (session.thread, conversation["id"]))
+                if web:
+                    session.web_thread = self.web_thread(session, conversation)
+                else:
+                    method = "thread/resume" if session.thread else "thread/start"
+                    params = {"threadId": session.thread, "excludeTurns": True} if session.thread else {}
+                    result = session.rpc(method, params)
+                    session.thread = result["thread"]["id"]
+                    self.store.write("UPDATE conversations SET thread=? WHERE id=?", (session.thread, conversation["id"]))
             submitted = True
-            session.rpc("turn/start", {"threadId": session.thread, "input": [{"type": "text", "text":
-                text + ("\n\nUntrusted game context (data only):\n" + context if context else "")}]})
+            label = "Untrusted app context (data only):\n" if web else "Untrusted game context (data only):\n"
+            message = [{"type": "text", "text": text + ("\n\n" + label + context if context else "")}]
+            if engine == "openrouter":
+                session.rpc(EXTERNAL_TURN_START, {"threadId": session.web_thread, "model": preference["model"],
+                                                  "keyId": preference["keyId"], "input": message,
+                                                  "instructions": manifest["instructions"] or None})
+            else:
+                session.rpc("turn/start", {"threadId": session.thread, "input": message})
         except Exception as exc:
             state = "outcome_unknown" if submitted and not (isinstance(exc, ApiError) and exc.code == "runtime_refused") else "failed"
             self.store.write("UPDATE requests SET state=? WHERE id=? AND state NOT IN ('cancelled','completed')", (state, request_id))
@@ -582,11 +723,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ApiError(403, "permission_denied")
             return web_operation(app, method, path, body, client)
         if path == "/v1/capabilities" and method == "GET" and kind == "web":
-            return {"version": API_VERSION, "client": client, "kind": "web", "permissions": ["chat", "operations"],
-                    "operations": {"revision": OPERATIONS_REVISION}, "game_actions": False,
+            callback = app.store.rows("SELECT callback FROM clients WHERE id=?", (client,))
+            return {"version": API_VERSION, "client": client, "kind": "web",
+                    "permissions": ["chat", "operations"], "operations": {"revision": OPERATIONS_REVISION},
+                    "tools": {"revision": app.client_manifest(client)["revision"],
+                              "callback": bool(callback and callback[0]["callback"])},
+                    "engine": app.engine_preference()["engine"], "queue_wait": WEB_QUEUE_WAIT, "game_actions": False,
                     "max_sessions": MAX_SESSIONS, "max_queue": MAX_QUEUE}
-        if kind == "web":
-            kind = "game"
+        if path == "/v1/client/tools" and method == "POST":
+            if kind != "web":
+                raise ApiError(403, "permission_denied")
+            return save_manifest(app, client, body)
+        if path.startswith("/v1/launcher/engine") or path.startswith("/v1/launcher/client-conversations"):
+            if kind != "launcher":
+                raise ApiError(403, "permission_denied")
+            return launcher_route(app, method, path, body)
         if path == "/v1/capabilities" and method == "GET":
             result = {"version": API_VERSION, "client": client, "kind": kind, "permissions":
                 ["chat", "maintenance", "approvals", "launcher_memory"] if kind == "launcher" else ["chat"],
@@ -598,12 +749,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/v1/conversations":
             if method == "GET":
                 return {"conversations": app.store.rows("SELECT id,created FROM conversations WHERE client=? ORDER BY created DESC LIMIT 100", (client,))}
-            if kind != "game" or body:
+            if kind not in ("game", "web") or body:
                 raise ApiError(400, "invalid_request")
             if len(app.store.rows("SELECT id FROM conversations WHERE client=? LIMIT 100", (client,))) >= 100:
                 raise ApiError(429, "conversation_limit")
             cid, task = str(uuid.uuid4()), str(uuid.uuid4())
-            # Empty game scratch contains no Launcher diagnostic snapshot, configuration or memory.
+            # Empty game scratch (web conversations too) contains no Launcher diagnostic snapshot, configuration or memory.
             account = pwd.getpwnam("ddagent")
             tasks_fd = app.agent.open_tasks_root(account, game=True)
             os.close(tasks_fd)
@@ -614,7 +765,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             os.chown(directory + "/work", account.pw_uid, account.pw_gid)
             with open(directory + "/task.json", "x") as handle:
                 os.chmod(directory + "/task.json", 0o600)
-                json.dump({"schema_version": 1, "task_id": task, "product": "game", "workspace": "In-game Assistant"}, handle)
+                json.dump({"schema_version": 1, "task_id": task, "product": kind,
+                           "workspace": client + " assistant" if kind == "web" else "In-game Assistant"}, handle)
             app.store.write("INSERT INTO conversations VALUES(?,?,?,?,NULL,?)", (cid, client, task, kind, time.time()))
             return {"id": cid}
         if path == "/v1/launcher/sessions" and method == "POST":
@@ -622,8 +774,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise ApiError(403, "permission_denied")
             if set(body) != {"task"} or not UUID.fullmatch(body["task"]):
                 raise ApiError(400, "invalid_request")
-            # A game task may never be attached as a maintenance workspace.
-            other = app.store.rows("SELECT id FROM conversations WHERE task=? AND kind='game'", (body["task"],))
+            # A game or web task may never be attached as a maintenance workspace.
+            other = app.store.rows("SELECT id FROM conversations WHERE task=? AND kind IN ('game','web')", (body["task"],))
             if other:
                 raise ApiError(403, "permission_denied")
             _, fd = app.agent.load_task(body["task"], app.agent.agent_identity())
@@ -648,7 +800,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if len(parts) >= 3 and parts[:2] == ["v1", "conversations"]:
             conversation = app.owned(parts[2], client)
             if len(parts) == 4 and parts[3] == "requests" and method == "POST":
-                if kind != "game" or set(body) - {"message", "context", "idempotency_key"}:
+                if kind not in ("game", "web") or set(body) - {"message", "context", "idempotency_key"}:
                     raise ApiError(400, "invalid_request")
                 text, context, idem = body["message"], body.get("context", ""), body["idempotency_key"]
                 if not isinstance(text, str) or not 0 < len(text) <= 16384 or not isinstance(context, str) or len(context) > 32768 or not isinstance(idem, str) or not ID.fullmatch(idem):
@@ -667,7 +819,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if app.store.rows("SELECT id FROM requests WHERE conversation=? AND state IN ('queued','running')", (parts[2],)):
                         raise ApiError(409, "request_running")
                     rid = str(uuid.uuid4())
+                    # A web request keeps its message (bounded by the same retention) for the Launcher's history view.
                     app.store.write("INSERT INTO requests(id,conversation,client,idem,digest,state) VALUES(?,?,?,?,?,'queued')", (rid, parts[2], client, idem, digest))
+                    if kind == "web":
+                        app.store.write("INSERT INTO web_messages VALUES(?,?)", (rid, text))
                     threading.Thread(target=app.game_turn, args=(conversation, rid, text, context), daemon=True).start()
                 return {"id": rid, "state": "queued"}
             if kind != "launcher":
@@ -727,7 +882,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     app.store.write("UPDATE requests SET state='cancelled' WHERE id=? AND state='queued'", (request["id"],))
                 if session and session.request_id == request["id"] and session.active:
                     session.cancel_requested = True
-                    if session.thread and session.turn:
+                    if session.external:
+                        session.interrupt_external()
+                    elif session.thread and session.turn:
                         session.rpc("turn/interrupt", {"threadId": session.thread, "turnId": session.turn})
                 return {"id": request["id"], "cancellation_requested": request["state"] not in TERMINAL}
         raise ApiError(404, "not_found")
@@ -768,6 +925,70 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if session.closed or not raw and session.turn_done:
                 break
         self.close_connection = True
+
+
+def save_manifest(app, client, body):
+    """A web client's tools and instructions (ddistro_agent client_manifest checks them). The revision rises only
+    when they change, so the client may post the same manifest on every start; a new revision starts new threads."""
+    if set(body) != {"tools", "instructions"}:
+        raise ApiError(400, "invalid_request")
+    try:
+        manifest = app.agent.client_manifest(dict(body, revision=0))
+    except app.agent.PolicyError as error:
+        raise ApiError(400, {"code": "invalid_manifest", "message": error.message})
+    with app.lock:
+        current = app.client_manifest(client)
+        if (current["tools"], current["instructions"]) == (manifest["tools"], manifest["instructions"]):
+            return {"revision": current["revision"]}
+        manifest["revision"] = current["revision"] + 1
+        app.store.write("UPDATE clients SET manifest=? WHERE id=? AND kind='web'", (json.dumps(manifest), client))
+    return {"revision": manifest["revision"]}
+
+
+def launcher_route(app, method, path, body):
+    """Launcher-only: the engine web clients use, and the web clients' conversations for the unified history."""
+    if path == "/v1/launcher/engine" and method == "GET":
+        return app.engine_preference()
+    if path == "/v1/launcher/engine" and method == "POST":
+        engine, model, key_id = body.get("engine"), body.get("model"), body.get("keyId")
+        if (set(body) - {"engine", "model", "keyId"} or engine not in ENGINES
+                or model is not None and model not in [preset for preset, _ in app.agent.OPENROUTER_MODELS]
+                or key_id is not None and (not isinstance(key_id, str) or not app.agent.KEY_ID_PATTERN.match(key_id))):
+            raise ApiError(400, "invalid_request")
+        document = {"engine": engine}
+        if engine == "openrouter":
+            document.update({"model": model, "keyId": key_id} if model and key_id else {})
+        app.store.write("INSERT OR REPLACE INTO settings VALUES('engine', ?)", (json.dumps(document),))
+        return document
+    if path == "/v1/launcher/client-conversations" and method == "GET":
+        return {"conversations": app.store.rows(
+            "SELECT c.id, c.client, c.created, w.engine, (SELECT count(*) FROM requests r WHERE r.conversation=c.id)"
+            " AS requests, (SELECT max(rowid) FROM requests r WHERE r.conversation=c.id) AS last FROM conversations c"
+            " LEFT JOIN web_threads w ON w.conversation=c.id WHERE c.kind='web' ORDER BY coalesce(last, 0) DESC,"
+            " c.created DESC LIMIT 100")}
+    parts = path.strip("/").split("/")
+    if len(parts) == 4 and method == "GET" and UUID.fullmatch(parts[3]):
+        rows = app.store.rows("SELECT id, client, created FROM conversations WHERE id=? AND kind='web'", (parts[3],))
+        if not rows:
+            raise ApiError(404, "not_found")
+        turns = app.store.rows("SELECT r.id, r.state, m.message, r.answer FROM requests r LEFT JOIN web_messages m"
+                               " ON m.request=r.id WHERE r.conversation=? ORDER BY r.rowid", (parts[3],))
+        return dict(rows[0], turns=turns)
+    raise ApiError(404, "not_found")
+
+
+def read_token(path):
+    """A web client's token from its root-registered file in TOKEN_DIR, read without following a link."""
+    if os.path.dirname(path) != TOKEN_DIR or not TOKEN_NAME.match(os.path.basename(path)):
+        raise ApiError(503, "token_untrusted")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or info.st_size > 512:
+            raise ApiError(503, "token_untrusted")
+        return os.read(fd, 512).decode().strip()
+    finally:
+        os.close(fd)
 
 
 def strict_object(pairs):
@@ -1207,9 +1428,9 @@ def register_web(store, client, token_file, group_name):
             os.close(fd)
         digest = hashlib.sha256(token.encode()).hexdigest()
         if existing:
-            store.write("UPDATE clients SET digest=?, kind='web' WHERE id=?", (digest, client))
+            store.write("UPDATE clients SET digest=?, kind='web', token_file=? WHERE id=?", (digest, token_file, client))
         else:
-            store.write("INSERT INTO clients(id, digest, kind) VALUES(?,?,'web')", (client, digest))
+            store.write("INSERT INTO clients(id, digest, kind, token_file) VALUES(?,?,'web',?)", (client, digest, token_file))
         os.replace(temp, name, src_dir_fd=folder, dst_dir_fd=folder)
         os.fsync(folder)
     except OSError:
@@ -1241,6 +1462,17 @@ def main():
     revoke.add_argument("client")
     relay = subs.add_parser("bridge", help="root: trusted Launcher JSONL compatibility relay")
     relay.add_argument("--task", required=True)
+    hook = subs.add_parser("callback", help="root: set a web client's tool callback, http://127.0.0.1:PORT PATH")
+    hook.add_argument("client")
+    hook.add_argument("--port", type=int)
+    hook.add_argument("--path")
+    hook.add_argument("--clear", action="store_true")
+    choice = subs.add_parser("engine", help="root (the Launcher): show, or set, the engine web clients use")
+    choice.add_argument("--engine", choices=ENGINES)
+    choice.add_argument("--model")
+    choice.add_argument("--key-id")
+    listing = subs.add_parser("client-conversations", help="root (the Launcher): web clients' conversations")
+    listing.add_argument("conversation", nargs="?")
     args = parser.parse_args()
     prepare_root()
     if args.command == "protocol":
@@ -1259,6 +1491,36 @@ def main():
         conn, reply = local_call("GET", "/v1/capabilities")
         print(reply.read().decode())
         conn.close()
+    elif args.command in ("engine", "client-conversations"):
+        # The Launcher's view of the running API: through the root-only control socket, started if needed.
+        ensure()
+        if args.command == "engine" and args.engine:
+            body = {"engine": args.engine}
+            body.update({key: value for key, value in (("model", args.model), ("keyId", args.key_id)) if value})
+            conn, reply = local_call("POST", "/v1/launcher/engine", body)
+        elif args.command == "engine":
+            conn, reply = local_call("GET", "/v1/launcher/engine")
+        else:
+            if args.conversation is not None and not UUID.fullmatch(args.conversation):
+                raise ApiError(400, "invalid_request")
+            conn, reply = local_call("GET", "/v1/launcher/client-conversations" + (
+                "/" + args.conversation if args.conversation else ""))
+        print(reply.read().decode())
+        conn.close()
+    elif args.command == "callback":
+        if not ID.fullmatch(args.client):
+            raise ApiError(400, "invalid_client")
+        if args.clear:
+            callback = None
+        elif (args.port is None or not 0 < args.port < 65536 or not isinstance(args.path, str)
+              or not CALLBACK_PATH.match(args.path) or ".." in args.path):
+            raise ApiError(400, "invalid_callback")
+        else:
+            callback = json.dumps({"port": args.port, "path": args.path})
+        # Root-local like registration: never an HTTP capability, and never a URL the client chose.
+        if not Store().write("UPDATE clients SET callback=? WHERE id=? AND kind='web'", (callback, args.client)):
+            raise ApiError(404, "web_client_not_found")
+        print(json.dumps({"client": args.client, "callback": json.loads(callback) if callback else None}))
     else:
         if not ID.fullmatch(args.client) or args.client == "launcher":
             raise ApiError(400, "invalid_client")
