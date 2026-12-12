@@ -204,5 +204,8 @@ Add an entry with a unique lowercase id, database and adapter "badge-v1" to the 
 root-owned consumer registry. The database must expose public.dwemer_badge_references
 (id integer, label text, shared_key_id uuid) to the metadata role. Grant only SELECT on
 that view. Include unused badges. Missing views or unreadable grants block deletion.
-Check badgeConsumerReady(id, connection) before reporting protection. This scan covers
-committed references only. Serialize administrative deletes with badge edits.
+Check badgeConsumerReady(id, connection) before reporting protection. Use bindBadge(id, connection,
+keyId, write) for new or changed references. Pass an idle connection and commit
+inside write, returning the badge id or null on conflict. Only bound confirms the
+deletion scan saw the committed badge. Reload on unknown or exception. Keep
+endpoint checks at dispatch.
