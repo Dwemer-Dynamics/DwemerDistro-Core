@@ -111,15 +111,16 @@ final class DistroSharedKeys {
                     }
                     continue;
                 }
-                if ($product['id'] === 'chim4') {
-                    // Badges have no enabled state: every badge holding a reference counts, used by a connector or not.
-                    $query = 'SELECT id, label, shared_key_id::text FROM public.' . self::CHIM_REFERENCES
+                if ($product['id'] === 'chim4' || isset($product['badge_view'])) {
+                    $table = $product['badge_view'] ?? self::CHIM_REFERENCES;
+                    $label = isset($product['badge_view']) ? $product['id'] : 'CHIM 4';
+                    $query = 'SELECT id, label, shared_key_id::text FROM public.' . $table
                         . ' WHERE shared_key_id IS NOT NULL'
                         . ($keyId === null ? '' : ' AND shared_key_id = $1::uuid') . ' ORDER BY id LIMIT 129';
                     foreach (self::boundedRows($connection, $query, $keyId) as $row) {
                         $usage[] = ['key_id' => $row['shared_key_id'], 'connection_id' => (int)$row['id'],
-                            'label' => 'CHIM 4: ' . $row['label'] . ' (key)', 'status' => 'active',
-                            'product' => 'chim4', 'table' => self::CHIM_REFERENCES];
+                            'label' => $label . ': ' . $row['label'] . ' (key)', 'status' => 'active',
+                            'product' => $product['id'], 'table' => $table];
                     }
                     continue;
                 }
@@ -142,6 +143,38 @@ final class DistroSharedKeys {
             }
         }
         return $usage;
+    }
+
+    /** Check active key metadata against the same endpoint policy as resolve, without decrypting. */
+    public static function available(string $keyId, string $kind, string $endpoint): bool {
+        try {
+            if (!in_array($kind, ['llm', 'tts', 'stt'], true)) {
+                return false;
+            }
+            [$keys, $origin] = self::manager($kind, $endpoint);
+            $found = $keys->getKey($keyId);
+            return $found['outcome'] === 'found' && $found['data']['origin'] === $origin
+                && (ApiKeyManager::PROVIDERS[$found['data']['provider']]['kind'] ?? '') === self::storedKind($keys, $keyId, $kind);
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /** Require a readable deletion scan and the same database and view on both connections. */
+    public static function badgeConsumerReady(string $id, \PDO $db): bool {
+        try {
+            $identity = self::storeIdentity();
+            foreach (self::registeredProducts($identity) as $product) {
+                if ($product['id'] === $id && isset($product['badge_view'])) {
+                    $relations = [$product['badge_view']];
+                    self::consumerUsage(null, $identity);
+                    return self::databaseIdentity($db, $relations) === self::guardIdentity($product['database'], $relations);
+                }
+            }
+        } catch (Throwable) {
+            return false;
+        }
+        return false;
     }
 
     /** Resolve for the actual outbound endpoint, refusing every failure without reading a legacy copied value. */
@@ -487,11 +520,24 @@ final class DistroSharedKeys {
         }
         $products = [];
         foreach ($registry['products'] as $product) {
-            if (!is_array($product) || !in_array($product['id'] ?? null, [...array_keys(self::legacyProducts()), 'soulkiller', 'synth', 'chim4'], true)
+            $badge = ($product['adapter'] ?? null) === 'badge-v1';
+            $known = [...array_keys(self::legacyProducts()), 'soulkiller', 'synth', 'chim4'];
+            if (!is_array($product) || !is_string($product['id'] ?? null)
+                || ($badge === in_array($product['id'], $known, true))
+                || ($badge && !preg_match('/^[a-z][a-z0-9_]{0,47}$/D', $product['id']))
                 || !is_string($product['database'] ?? null)
                 || preg_match('/^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/D', $product['database']) !== 1
                 || isset($products[$product['id']])) {
                 throw new RuntimeException('Shared key usage is unavailable');
+            }
+            if ($badge) {
+                if (in_array($product['database'], ['postgres', 'template0', 'template1', $storeIdentity['database']], true)
+                    || count(array_keys(array_column($registry['products'], 'database'), $product['database'], true)) !== 1) {
+                    throw new RuntimeException('Shared key usage is unavailable');
+                }
+                $products[$product['id']] = ['id' => $product['id'], 'database' => $product['database'],
+                    'badge_view' => 'dwemer_badge_references'];
+                continue;
             }
             $tables = $product['tables'] ?? ['core_api_badge'];
             $allowed = match ($product['id']) {

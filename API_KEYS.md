@@ -199,3 +199,10 @@ server refuses to start; it never repairs an existing path.
 ## Check registered badge references before shared key deletion
 
 Allow administrators to register a fixed metadata view for badge consumers. Count saved references before deletion and expose readiness and endpoint checks without returning credentials.
+
+Add an entry with a unique lowercase id, database and adapter "badge-v1" to the existing
+root-owned consumer registry. The database must expose public.dwemer_badge_references
+(id integer, label text, shared_key_id uuid) to the metadata role. Grant only SELECT on
+that view. Include unused badges. Missing views or unreadable grants block deletion.
+Check badgeConsumerReady(id, connection) before reporting protection. This scan covers
+committed references only. Serialize administrative deletes with badge edits.
