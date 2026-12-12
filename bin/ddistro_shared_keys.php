@@ -111,15 +111,16 @@ final class DistroSharedKeys {
                     }
                     continue;
                 }
-                if ($product['id'] === 'chim4') {
-                    // Badges have no enabled state: every badge holding a reference counts, used by a connector or not.
-                    $query = 'SELECT id, label, shared_key_id::text FROM public.' . self::CHIM_REFERENCES
+                if ($product['id'] === 'chim4' || isset($product['badge_view'])) {
+                    $table = $product['badge_view'] ?? self::CHIM_REFERENCES;
+                    $label = isset($product['badge_view']) ? $product['id'] : 'CHIM 4';
+                    $query = 'SELECT id, label, shared_key_id::text FROM public.' . $table
                         . ' WHERE shared_key_id IS NOT NULL'
                         . ($keyId === null ? '' : ' AND shared_key_id = $1::uuid') . ' ORDER BY id LIMIT 129';
                     foreach (self::boundedRows($connection, $query, $keyId) as $row) {
                         $usage[] = ['key_id' => $row['shared_key_id'], 'connection_id' => (int)$row['id'],
-                            'label' => 'CHIM 4: ' . $row['label'] . ' (key)', 'status' => 'active',
-                            'product' => 'chim4', 'table' => self::CHIM_REFERENCES];
+                            'label' => $label . ': ' . $row['label'] . ' (key)', 'status' => 'active',
+                            'product' => $product['id'], 'table' => $table];
                     }
                     continue;
                 }
@@ -142,6 +143,66 @@ final class DistroSharedKeys {
             }
         }
         return $usage;
+    }
+
+    /**
+     * A badge-v1 consumer commits a single reference and returns its integer id, or null on conflict.
+     * Badges have no endpoint until dispatch. Accept only supported active keys with a secure origin.
+     * On unknown or exception reload before retrying, since the consumer may already have committed.
+     */
+    public static function bindBadge(string $productId, \PDO $db, string $keyId, callable $write): array {
+        try {
+            if ($db->getAttribute(\PDO::ATTR_DRIVER_NAME) !== 'pgsql') {
+                return ['outcome' => 'not_prepared', 'id' => null];
+            }
+            self::loadRuntime();
+            $keys = ApiKeyManager::fromEnvironment();
+            $found = $keys->getKey($keyId);
+            if ($found['outcome'] !== 'found') {
+                return ['outcome' => $found['outcome'], 'id' => null];
+            }
+            $key = $found['data'];
+            if (!in_array($key['kind'], ['llm', 'tts', 'stt'], true) || !str_starts_with($key['origin'], 'https://')
+                || ApiKeyManager::canonicalOrigin($key['origin']) !== $key['origin']) {
+                return ['outcome' => 'unsupported', 'id' => null];
+            }
+            return self::bindReference($productId, ['dwemer_badge_references'], $db, $keys, $keyId, $key['origin'],
+                $key['provider'], static fn (): array => ['authorized', $key['kind']], $write, true);
+        } catch (Throwable) {
+            throw new RuntimeException('Shared API key binding unavailable');
+        }
+    }
+
+    /** Check active key metadata against the same endpoint policy as resolve, without decrypting. */
+    public static function available(string $keyId, string $kind, string $endpoint): bool {
+        try {
+            if (!in_array($kind, ['llm', 'tts', 'stt'], true)) {
+                return false;
+            }
+            [$keys, $origin] = self::manager($kind, $endpoint);
+            $found = $keys->getKey($keyId);
+            return $found['outcome'] === 'found' && $found['data']['origin'] === $origin
+                && (ApiKeyManager::PROVIDERS[$found['data']['provider']]['kind'] ?? '') === self::storedKind($keys, $keyId, $kind);
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /** Require a readable deletion scan and the same database and view on both connections. */
+    public static function badgeConsumerReady(string $id, \PDO $db): bool {
+        try {
+            $identity = self::storeIdentity();
+            foreach (self::registeredProducts($identity) as $product) {
+                if ($product['id'] === $id && isset($product['badge_view'])) {
+                    $relations = [$product['badge_view']];
+                    self::consumerUsage(null, $identity);
+                    return self::databaseIdentity($db, $relations) === self::guardIdentity($product['database'], $relations);
+                }
+            }
+        } catch (Throwable) {
+            return false;
+        }
+        return false;
     }
 
     /** Resolve for the actual outbound endpoint, refusing every failure without reading a legacy copied value. */
@@ -265,7 +326,7 @@ final class DistroSharedKeys {
      * pinned manager locks the key; a non-null $provider is checked again against the locked row.
      */
     private static function bindReference(string $productId, array $relations, \PgSql\Connection|\PDO $db, ApiKeyManager $keys,
-        string $keyId, string $origin, ?string $provider, callable $authorize, callable $write): array {
+        string $keyId, string $origin, ?string $provider, callable $authorize, callable $write, bool $badge = false): array {
         try {
             if (!self::idle($db)) {
                 return ['outcome' => 'transaction_open', 'id' => null];
@@ -276,7 +337,8 @@ final class DistroSharedKeys {
                 $product = $candidate['id'] === $productId ? $candidate : $product;
             }
             // The caller's connection must be the exact registered database the deletion guard scans.
-            if ($product === null || self::databaseIdentity($db, $relations) !== self::guardIdentity($product['database'], $relations)) {
+            if ($product === null || ($badge && ($product['badge_view'] ?? null) !== $relations[0])
+                || self::databaseIdentity($db, $relations) !== self::guardIdentity($product['database'], $relations)) {
                 return ['outcome' => 'not_prepared', 'id' => null];
             }
             [$outcome, $storedKind] = $authorize();
@@ -284,7 +346,7 @@ final class DistroSharedKeys {
                 return ['outcome' => $outcome, 'id' => null];
             }
             $database = $product['database'];
-            $locked = $keys->withBindableKey($keyId, $storedKind, $origin, static function (array $row) use ($db, $keyId, $identity, $write, $productId, $database, $provider): array {
+            $locked = $keys->withBindableKey($keyId, $storedKind, $origin, static function (array $row) use ($db, $keyId, $identity, $write, $productId, $database, $provider, $badge): array {
                 if ($provider !== null && ($row['provider'] ?? null) !== $provider) {
                     return ['outcome' => 'provider_mismatch', 'id' => null];
                 }
@@ -304,6 +366,16 @@ final class DistroSharedKeys {
                 }
                 if ($id === null) {
                     return ['outcome' => 'conflict', 'id' => null];
+                }
+                if ($badge) {
+                    // Re-read through the deletion scan on fresh connections before releasing the key lock.
+                    foreach (self::consumerUsage($keyId, $identity) as $reference) {
+                        if ($reference['product'] === $productId && $reference['connection_id'] === $id
+                            && $reference['key_id'] === $keyId && is_int($id) && $id > 0) {
+                            return ['outcome' => 'bound', 'id' => $id];
+                        }
+                    }
+                    return ['outcome' => 'unknown', 'id' => null];
                 }
                 if ($productId !== 'chim4') {
                     if (!is_string($id)) {
@@ -487,11 +559,24 @@ final class DistroSharedKeys {
         }
         $products = [];
         foreach ($registry['products'] as $product) {
-            if (!is_array($product) || !in_array($product['id'] ?? null, [...array_keys(self::legacyProducts()), 'soulkiller', 'synth', 'chim4'], true)
+            $badge = ($product['adapter'] ?? null) === 'badge-v1';
+            $known = [...array_keys(self::legacyProducts()), 'soulkiller', 'synth', 'chim4'];
+            if (!is_array($product) || !is_string($product['id'] ?? null)
+                || ($badge === in_array($product['id'], $known, true))
+                || ($badge && !preg_match('/^[a-z][a-z0-9_]{0,47}$/D', $product['id']))
                 || !is_string($product['database'] ?? null)
                 || preg_match('/^[a-zA-Z_][a-zA-Z0-9_]{0,62}$/D', $product['database']) !== 1
                 || isset($products[$product['id']])) {
                 throw new RuntimeException('Shared key usage is unavailable');
+            }
+            if ($badge) {
+                if (in_array($product['database'], ['postgres', 'template0', 'template1', $storeIdentity['database']], true)
+                    || count(array_keys(array_column($registry['products'], 'database'), $product['database'], true)) !== 1) {
+                    throw new RuntimeException('Shared key usage is unavailable');
+                }
+                $products[$product['id']] = ['id' => $product['id'], 'database' => $product['database'],
+                    'badge_view' => 'dwemer_badge_references'];
+                continue;
             }
             $tables = $product['tables'] ?? ['core_api_badge'];
             $allowed = match ($product['id']) {
