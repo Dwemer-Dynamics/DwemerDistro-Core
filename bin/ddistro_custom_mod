@@ -791,13 +791,20 @@ def discover_remote_refs(source, local_source):
 
 def read_commit_manifest(checkout, ref):
     """Read and validate the manifest and tree from a commit, never from the worktree."""
-    raw = git(["show", f"{ref}:{MANIFEST_NAME}"], cwd=checkout,
-              message=f"The repository has no {MANIFEST_NAME} at its root.").stdout
-    manifest = parse_manifest(raw)
-    tree = git(["ls-tree", "-r", "-z", "--full-tree", ref], cwd=checkout,
+    prefix = ""
+    raw = git(["show", f"{ref}:{MANIFEST_NAME}"], cwd=checkout, check=False)
+    if raw.returncode != 0:
+        prefix = "server/"
+        raw = git(["show", f"{ref}:{prefix}{MANIFEST_NAME}"], cwd=checkout,
+                  message=f"The repository has no {MANIFEST_NAME} at its root or under server/.")
+    manifest = parse_manifest(raw.stdout)
+    if prefix and (manifest["schema_version"] != 2 or manifest["distribution"]["server"].get("root", "").rstrip("/") != "server"):
+        raise ModError("A nested manifest must declare a release package rooted at server/.")
+    tree_ref = f"{ref}:server" if prefix else ref
+    tree = git(["ls-tree", "-r", "-z", "--full-tree", tree_ref], cwd=checkout,
                message="Could not list repository files.").stdout
     paths = validate_tree(parse_ls_tree(tree), manifest)
-    template = git(["show", f"{ref}:{manifest['setup']['config_template']}"], cwd=checkout,
+    template = git(["show", f"{ref}:{prefix}{manifest['setup']['config_template']}"], cwd=checkout,
                    message="Could not read the config template.").stdout
     render_config(template, manifest["setup"], "x" * 48, database_name_for(manifest["id"]))
     commit = git(["rev-parse", "--verify", ref + "^{commit}"], cwd=checkout).stdout.decode().strip()
@@ -1998,6 +2005,8 @@ def update_checkout(entry, folder, source, local, branch, progress, expect_commi
         cwd=folder, local_source=local, timeout=CLONE_TIMEOUT, message="Could not download the update.")
     incoming = f"refs/remotes/origin/{branch}"
     manifest, new_paths, template, commit = read_commit_manifest(folder, incoming)
+    if manifest["schema_version"] == 2:
+        raise ModError("This mod publishes release packages. Use the release installer to update it.")
     if expect_commit and commit != expect_commit:
         raise ModError(f"Branch {branch} changed after it was reviewed. Nothing was changed.")
     if manifest["id"] != entry["id"]:
