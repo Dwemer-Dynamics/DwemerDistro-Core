@@ -127,7 +127,14 @@ means the write may have completed: reload, never retry. Clearing a reference ne
 
 CHIM 4 resolves at dispatch only with `DistroSharedKeys::resolveChim($keyId, $provider, $kind, $savedUrl)`,
 with the same exact provider, capability and origin rules; `resolve()` keeps its existing semantics and
-never accepts `itt`. `DistroSharedKeys::chimKeyCatalog()` lists the active global keys for CHIM 4's key
+never accepts `itt` or `music`. Music dispatch accepts `sunoapi` (SunoAPI.org at `apibox.erweima.ai`),
+`fal` (at `fal.run`), `ace_step` (an explicit HTTPS or loopback origin) and existing `elevenlabs` voice keys.
+The installer extends the verified bundle in staging and checks the provider catalog version on upgrades.
+When updating the bundle pin, recheck the manager, installer SQL and both database snapshots together.
+Opening Global API Keys runs full setup. A runtime-only update keeps an existing matching bundle
+compatible with its store until that setup runs.
+
+`DistroSharedKeys::chimKeyCatalog()` lists the active global keys for CHIM 4's key
 picker as `key_id`, `provider`, `label` and `origin` only: no secret, masked preview or diagnostic.
 
 For `llm` and `tts` the provider's stored kind must match. `stt` uses the STT providers below. `itt` (CHIM 4

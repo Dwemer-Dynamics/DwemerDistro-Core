@@ -13,7 +13,7 @@ final class DistroSharedKeys {
     public const REGISTRY = '/etc/dwemer/shared-key-consumers.json';
     /**
      * Callers check this before relying on STT resolution or guarded saved-connector binding. chim_badge_binding is
-     * CHIM 4's whole contract: bindChimBadge, resolveChim (including itt) and chimKeyCatalog.
+     * CHIM 4's whole contract: bindChimBadge, resolveChim (including itt and music) and chimKeyCatalog.
      */
     public const CAPABILITIES = ['stt', 'saved_connector_binding', 'chim_badge_binding'];
     /**
@@ -196,7 +196,7 @@ final class DistroSharedKeys {
      * CHIM 4 badges: the bindSavedConnector contract for one core_api_badge row of the registered CHIM 4 database, on
      * CHIM 4's own Doctrine pdo_pgsql connection ($entityManager->getConnection()->getNativeConnection()); no second
      * writer connection is opened. $provider is the provider CHIM 4's driver policy requires for the connector the badge
-     * is chosen for, and $kind (llm, tts, stt or itt) and $endpoint are that connector's kind and saved URL; the key's
+     * is chosen for, and $kind (llm, tts, stt, itt or music) and $endpoint are that connector's kind and saved URL; the key's
      * stored provider must equal $provider exactly, may serve $kind and must be bound to $endpoint's exact origin.
      * $write must run one autocommitted statement on $db that sets that badge's shared_key_id to $keyId and return its
      * integer id (null when nothing was written). $db must be idle, on the registered database and server, and resolve
@@ -360,6 +360,7 @@ final class DistroSharedKeys {
     private static function chimAuthorize(ApiKeyManager $keys, string $keyId, string $provider, string $kind, string $origin): array {
         $capable = match ($kind) {
             'stt' => in_array($provider, self::STT_PROVIDERS, true),
+            'music' => in_array($provider, ['sunoapi', 'fal', 'ace_step', 'elevenlabs'], true),
             'itt' => in_array($provider, self::ITT_PROVIDERS, true),
             'llm', 'tts' => (ApiKeyManager::PROVIDERS[$provider]['kind'] ?? null) === $kind,
             default => false,
@@ -410,7 +411,7 @@ final class DistroSharedKeys {
     /** The pinned manager and the canonical origin of $endpoint, for a supported kind only. */
     private static function manager(string $kind, string $endpoint): array {
         self::loadRuntime();
-        if (!in_array($kind, ['llm', 'tts', 'stt', 'itt'], true) || !ProviderEndpoint::isValid($endpoint)) {
+        if (!in_array($kind, ['llm', 'tts', 'stt', 'itt', 'music'], true) || !ProviderEndpoint::isValid($endpoint)) {
             throw new RuntimeException();
         }
         $origin = SettingsRegistry::endpointOrigin($endpoint);
