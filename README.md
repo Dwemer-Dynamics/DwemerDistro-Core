@@ -117,3 +117,7 @@ sudo ddistro_storage safe-cleanup
 
 The cleanup does not remove models, voices, databases, configuration, logs, or
 installed component environments.
+
+## Support administrator-selected startup services
+
+Administrators opt in by creating an empty file named after its init script in `/etc/dwemerdistro-services.d/` (root-owned, mode 0755). Start the selected services after the web server and stop them before database shutdown. A failed service must not block the others.
