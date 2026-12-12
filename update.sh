@@ -408,6 +408,13 @@ else
     exit 1
 fi
 
+# The shared pgAdmin page is optional; a failed refresh only warns.
+print_step "Updating pgAdmin"
+if ! /usr/local/bin/ensure_pgadmin 7<&-; then
+    printf "${YELLOW}[WARNING] pgAdmin was not fully updated. Database tools keep working; retry Update Distro.${NC}
+"
+fi
+
 # Existing and fresh users receive the same hash-verified runtime, without account sign-in.
 # An interrupted download can be retried; no user data or provider credentials are replaced.
 CURRENT_STEP="installing the Assistant runtime"
