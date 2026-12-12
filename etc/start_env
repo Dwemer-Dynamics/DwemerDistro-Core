@@ -278,6 +278,24 @@ fi
 # Custom mod workers (setup.service_script), after Apache and PostgreSQL; each runs as dwemer.
 /usr/local/bin/ddistro_custom_mod start-services || echo "WARNING: A custom mod service needs attention; see /var/log/dwemerdistro-custom-mods/. Official servers are unaffected."
 
+# Empty marker files select existing init scripts. Never source marker contents.
+admin_services() {
+    local dir=/etc/dwemerdistro-services.d marker name script limit=60
+    if [[ $1 == stop ]]; then limit=330; fi
+    [[ -d "$dir" && ! -L "$dir" ]] || return 0
+    [[ $(stat -c %u:%a "$dir") =~ ^0:[0-7]?[0-7][0145][0145]$ ]] || return 1
+    for marker in "$dir"/*; do
+        name=${marker##*/}
+        script=/etc/init.d/$name
+        [[ $name =~ ^[a-z][a-z0-9_-]{0,62}$ && -f "$marker" && ! -L "$marker" &&
+           -f "$script" && ! -L "$script" && -x "$script" ]] || continue
+        [[ $(stat -c %u:%a "$script") =~ ^0:[0-7]?[0-7][0145][0145]$ ]] || continue
+        timeout "$limit" "$script" "$1" </dev/null 8>&- 9>&- || echo "WARNING: $name failed to $1."
+    done
+}
+
+admin_services start || echo "WARNING: Check startup directory permissions."
+
 # Products declaring startup_after_database start their workers after Apache and PostgreSQL so they can claim jobs.
 for managed_product_line in "${MANAGED_PRODUCTS[@]}"; do
     read -r managed_product startup_phase _ <<< "$managed_product_line"
@@ -614,6 +632,7 @@ if runuser -u dwemer -- test -r /usr/local/bin/ddistro_lmstudio &&
    runuser -u dwemer -- test -x /usr/local/bin/ddistro_lmstudio; then
     runuser -u dwemer -- /usr/local/bin/ddistro_lmstudio shutdown
 fi
+admin_services stop || echo "WARNING: Check startup directory permissions."
 if [ -x "$SERVER_MANAGER" ]; then "$SERVER_MANAGER" stop-services; fi
 for managed_product_line in "${MANAGED_PRODUCTS[@]}"; do
     read -r _ _ _ _ system_service <<< "$managed_product_line"
