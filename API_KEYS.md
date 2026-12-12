@@ -195,3 +195,7 @@ server refuses to start; it never repairs an existing path.
   after its exit is confirmed. `hold` runs `ensure` and keeps the distro alive for the
   consumer's explicit Windows keep-alive session. When this distro is stopped the consumer reports the keys as
   unavailable; it has no fallback copy.
+
+## Check registered badge references before shared key deletion
+
+Allow administrators to register a fixed metadata view for badge consumers. Count saved references before deletion and expose readiness and endpoint checks without returning credentials.
