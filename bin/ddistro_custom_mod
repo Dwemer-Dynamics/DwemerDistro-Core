@@ -798,7 +798,7 @@ def read_commit_manifest(checkout, ref):
         raw = git(["show", f"{ref}:{prefix}{MANIFEST_NAME}"], cwd=checkout,
                   message=f"The repository has no {MANIFEST_NAME} at its root or under server/.")
     manifest = parse_manifest(raw.stdout)
-    if prefix and (manifest["schema_version"] != 2 or manifest["distribution"]["server"].get("root") != "server"):
+    if prefix and (manifest["schema_version"] != 2 or manifest["distribution"]["server"].get("root", "").rstrip("/") != "server"):
         raise ModError("A nested manifest must declare a release package rooted at server/.")
     tree_ref = f"{ref}:server" if prefix else ref
     tree = git(["ls-tree", "-r", "-z", "--full-tree", tree_ref], cwd=checkout,
