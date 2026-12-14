@@ -501,13 +501,16 @@ def checkout(component_id, entry):
             managed.update(path for path in current.get("data", []) if REL_PATH.match(path))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
-        dirty = as_dwemer(["git", "-c", "core.fileMode=false", "status", "--porcelain", "--untracked-files=no", "--",
+        # --ignore-cr-at-eol: a file stored with CRLF under an eol=lf .gitattributes rule always looks changed.
+        dirty = as_dwemer(["git", "-c", "core.fileMode=false", "diff", "--numstat", "--ignore-cr-at-eol", "HEAD", "--",
                            ".", *(f":(exclude,literal){name}" for name in sorted(managed))],
                           cwd=root, capture=True).strip()
         if dirty:
             fail(f"{root} has local changes, which were left unchanged:\n{dirty}")
     fetch_commit(entry)
-    as_dwemer(["git", "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", entry["commit"]], cwd=root)
+    # Mode-only changes (an old chmod -R 755) must not block the checkout either.
+    as_dwemer(["git", "-c", "advice.detachedHead=false", "-c", "core.fileMode=false", "checkout", "--quiet", "--detach",
+               entry["commit"]], cwd=root)
     with open(os.path.join(root, MANIFEST_NAME), "rb") as handle:
         return checked_manifest(handle.read(MAX_JSON_BYTES + 1), entry, component_id)
 
