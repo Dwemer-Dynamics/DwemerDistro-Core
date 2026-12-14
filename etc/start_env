@@ -403,16 +403,12 @@ if [ -e /usr/local/bin/sync_pockettts_connectors ]; then
 	fi
 fi
 
-if [ -f "/home/dwemer/piper/cuda-keyring_1.1-1_all.deb" ]; then 
-
-    if [ -f  "/home/dwemer/piper/start.sh" ]; then
-        echo -ne  "Starting Piper-TTS "
-        su dwemer -c /home/dwemer/piper/start.sh
-        if ! check_port 5000; then
-            L_PIPERTTS=1
-        fi
-    else
-        echo "Skipping Piper-TTS (not enabled)"
+# start.sh alone marks Piper enabled. The cuda-keyring .deb that used to gate this only exists in
+# Piper folders from old images, so fresh distros never started an enabled Piper.
+if [ -f  "/home/dwemer/piper/start.sh" ]; then
+    echo -ne  "Starting Piper-TTS "
+    su dwemer -c /home/dwemer/piper/start.sh
+    if ! check_port 5000; then
         L_PIPERTTS=1
     fi
 else
