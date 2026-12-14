@@ -1,0 +1,178 @@
+#!/bin/bash
+# Uninstall the components that ddistro_component does not manage: Higgs TTS 3, Pocket-TTS (GPU / audio.cpp),
+# LM Studio, the .NET 10 Runtime and CUDA. Managed components use ddistro_component uninstall.
+#
+#   ddistro_uninstall_component supports <id>          exit status 0 when <id> is one of these (any user)
+#   ddistro_uninstall_component keeps <id>             prints what --keep-data keeps, or nothing (any user)
+#   ddistro_uninstall_component <id> [--keep-data]     uninstall (root)
+#
+# Each component has a fixed recipe: its own folders, never a path from input. Shared runtimes refuse while an
+# installed component still needs them. Nothing asks for input; the launcher confirms first.
+set -euo pipefail
+
+COMPONENTS=" higgs audiocpp lmstudio dotnet cuda "
+HOME_DIR=/home/dwemer
+LOCK_PATH=/run/lock/dwemerdistro-components.lock
+
+log() { printf '[ddistro_uninstall_component] %s\n' "$*"; }
+fail() { printf '[ddistro_uninstall_component] ERROR: %s\n' "$*" >&2; exit 1; }
+usage() { fail "Usage: ddistro_uninstall_component supports|keeps <id> | <id> [--keep-data]"; }
+
+case "${1:-}" in
+    supports)
+        [ $# -eq 2 ] || usage
+        case "$COMPONENTS" in *" $2 "*) exit 0 ;; *) exit 1 ;; esac
+        ;;
+    keeps)
+        [ $# -eq 2 ] || usage
+        [ "$2" != lmstudio ] || echo "downloaded models ($HOME_DIR/.lmstudio/models)"
+        exit 0
+        ;;
+esac
+
+component="${1:-}"
+case "$COMPONENTS" in *" $component "*) ;; *) usage ;; esac
+keep_data=0
+case "${2:-}" in
+    "") ;;
+    --keep-data) keep_data=1 ;;
+    *) usage ;;
+esac
+[ $# -le 2 ] || usage
+[ "$(id -u)" -eq 0 ] || fail "ddistro_uninstall_component must run as root."
+
+# The same lock ddistro_component holds, so an uninstall never overlaps a component install.
+exec 9>"$LOCK_PATH"
+flock -n 9 || fail "Another component install is running. Wait for it to finish."
+
+# Stops dwemer's processes whose executable or working folder is inside $1, then waits up to 10 seconds.
+stop_processes_under() {
+    local root="$1" pid exe cwd pids=() alive=() _
+    for pid in $(pgrep -u dwemer || true); do
+        exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+        cwd="$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)"
+        case "$exe/" in "$root"/*) pids+=("$pid"); continue ;; esac
+        case "$cwd/" in "$root"/*) pids+=("$pid") ;; esac
+    done
+    [ "${#pids[@]}" -gt 0 ] || return 0
+    log "Stopping the running service."
+    kill -TERM "${pids[@]}" 2>/dev/null || true
+    for _ in {1..20}; do
+        alive=()
+        for pid in "${pids[@]}"; do ! kill -0 "$pid" 2>/dev/null || alive+=("$pid"); done
+        [ "${#alive[@]}" -gt 0 ] || return 0
+        sleep 0.5
+    done
+    kill -KILL "${alive[@]}" 2>/dev/null || true
+}
+
+# Removes a fixed folder under /home/dwemer, refusing links and anything outside it.
+remove_home_folder() {
+    local path="$1"
+    case "$path" in "$HOME_DIR"/?*) ;; *) fail "Refusing to remove $path." ;; esac
+    [ ! -L "$path" ] || fail "$path is a link; it was left unchanged."
+    rm -rf --one-file-system -- "$path"
+}
+
+installed_package() {
+    [ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)" = "install ok installed" ]
+}
+
+# Purges exactly the given packages, after a simulation shows apt would remove nothing else.
+purge_only() {
+    local simulation removed extra
+    simulation="$(apt-get -s purge "$@" 2>&1)" || fail "apt could not plan the removal: ${simulation##*$'\n'}"
+    removed="$(sed -n 's/^Purg \([^ ]*\).*/\1/p' <<< "$simulation" | sort -u)"
+    extra="$(comm -23 <(printf '%s\n' "$removed") <(printf '%s\n' "$@" | sort -u) | tr '\n' ' ')"
+    [ -z "$extra" ] || fail "Removing it would also remove other packages ($extra); nothing was changed."
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y "$@"
+}
+
+case "$component" in
+    higgs)
+        root="$HOME_DIR/higgs-tts"
+        [ -e "$root" ] || { log "Higgs TTS 3 is not installed."; exit 0; }
+        exec 8>/var/lock/dwemerdistro-higgs-install.lock
+        flock -n 8 || fail "Higgs installation is running; uninstall it after the installation finishes."
+        if [ -x "$root/service.sh" ]; then
+            "$root/service.sh" stop || log "The Higgs service did not stop cleanly; stopping its processes."
+        fi
+        stop_processes_under "$root"
+        remove_home_folder "$root"
+        log "Higgs TTS 3 is uninstalled."
+        ;;
+
+    audiocpp)
+        root="$HOME_DIR/audio.cpp"
+        [ -e "$root" ] || { log "Pocket-TTS (GPU / audio.cpp) is not installed."; exit 0; }
+        stop_processes_under "$root"
+        # Voices are the only data here a reinstall cannot download again; keep them outside the folder.
+        if [ -d "$root/speakers" ] && [ ! -L "$root/speakers" ] && [ -n "$(ls -A "$root/speakers")" ]; then
+            kept="$HOME_DIR/.dwemerdistro/kept/audiocpp/speakers-$(date +%Y%m%d-%H%M%S)"
+            runuser -u dwemer -- mkdir -p "$(dirname "$kept")"
+            mv -- "$root/speakers" "$kept"
+            log "Your audio.cpp voices were kept in $kept."
+        fi
+        remove_home_folder "$root"
+        log "Pocket-TTS (GPU / audio.cpp) is uninstalled."
+        ;;
+
+    lmstudio)
+        root="$HOME_DIR/.lmstudio"
+        [ -e "$root" ] || [ -e /etc/sudoers.d/dwemerdistro-lmstudio ] || { log "LM Studio is not installed."; exit 0; }
+        exec 8>/var/lock/dwemerdistro-lmstudio-install.lock
+        flock -n 8 || fail "LM Studio installation is running; uninstall it after the installation finishes."
+        stop_processes_under "$root"
+        # The web panel may no longer run the LM Studio helper as dwemer.
+        rm -f /etc/sudoers.d/dwemerdistro-lmstudio
+        rm -rf --one-file-system /opt/dwemerdistro-lmstudio
+        if [ -e "$root" ]; then
+            [ ! -L "$root" ] || fail "$root is a link; it was left unchanged."
+            if [ "$keep_data" -eq 1 ] && [ -d "$root/models" ]; then
+                find "$root" -mindepth 1 -maxdepth 1 ! -name models -exec rm -rf --one-file-system -- {} +
+                log "Kept your downloaded models in $root/models."
+            else
+                remove_home_folder "$root"
+            fi
+        fi
+        rm -f "$HOME_DIR/.lmstudio-home-pointer"
+        log "LM Studio is uninstalled."
+        ;;
+
+    dotnet)
+        installed_package aspnetcore-runtime-10.0 || { log "The .NET 10 Runtime is not installed."; exit 0; }
+        # The SDK depends on this runtime, so apt would remove it too and break Reign server setup.
+        ! installed_package dotnet-sdk-10.0 ||
+            fail "The .NET 10 SDK is installed and needs this runtime (Reign uses it); nothing was changed."
+        ! pgrep -x dotnet >/dev/null || fail "A .NET server is running. Stop it, then uninstall again."
+        # The runtime and the .NET packages apt installed only for it; other packages are left alone.
+        mapfile -t packages < <(
+            { echo aspnetcore-runtime-10.0
+              apt-mark showauto 2>/dev/null | grep -E '^(dotnet-(runtime|runtime-deps|hostfxr|host)|aspnetcore-targeting-pack)(-10\.0)?$' || true
+            } | sort -u | while read -r package; do installed_package "$package" && echo "$package"; done)
+        purge_only "${packages[@]}"
+        log "The .NET 10 Runtime is uninstalled."
+        ;;
+
+    cuda)
+        dependents=()
+        [ ! -e "$HOME_DIR/audio.cpp" ] || dependents+=("Pocket-TTS (GPU / audio.cpp)")
+        [ ! -e "$HOME_DIR/higgs-tts" ] || dependents+=("Higgs TTS 3")
+        [ ! -e "$HOME_DIR/llama-cpp" ] || dependents+=("llama.cpp")
+        # A managed XTTS bundles its CUDA libraries; an older install may still build DeepSpeed with nvcc.
+        if [ -x "$HOME_DIR/python-tts/bin/python" ] && ! /usr/local/bin/ddistro_component managed xtts >/dev/null 2>&1; then
+            dependents+=("XTTS (installed before DwemerDistro managed it; reinstall XTTS first)")
+        fi
+        if [ "${#dependents[@]}" -gt 0 ]; then
+            fail "CUDA is still needed by: $(IFS=,; echo "${dependents[*]}" | sed 's/,/, /g'). Uninstall those first; nothing was changed."
+        fi
+        # The toolkit packages from NVIDIA's feed. The feed keyring and cuDNN stay; nothing else uses this list.
+        mapfile -t packages < <(dpkg-query -W -f='${Package} ${Status}\n' 2>/dev/null |
+            awk '$4 == "installed" {print $1}' |
+            grep -E '^(cuda-[a-z0-9-]+-[0-9]+-[0-9]+|cuda-toolkit(-[0-9]+(-[0-9]+)?)?(-config-common)?|libnvvm(-dev)?-[0-9]+-[0-9]+|libnvptxcompiler(-dev)?-[0-9]+-[0-9]+|libcublas(-dev)?-[0-9]+-[0-9]+|libcufft(-dev)?-[0-9]+-[0-9]+|libcufile(-dev)?-[0-9]+-[0-9]+|libcurand(-dev)?-[0-9]+-[0-9]+|libcusolver(-dev)?-[0-9]+-[0-9]+|libcusparse(-dev)?-[0-9]+-[0-9]+|libnpp(-dev)?-[0-9]+-[0-9]+|libnvjitlink(-dev)?-[0-9]+-[0-9]+|libnvjpeg(-dev)?-[0-9]+-[0-9]+|libnvfatbin(-dev)?-[0-9]+-[0-9]+|nsight-(compute|systems)-[0-9.-]+|gds-tools-[0-9]+-[0-9]+)$' |
+            grep -v '^cuda-keyring$' || true)
+        [ "${#packages[@]}" -eq 0 ] || purge_only "${packages[@]}"
+        rm -f /var/lib/dwemerdistro/cuda-selection.env "$HOME_DIR/.cuda_config"
+        if [ "${#packages[@]}" -eq 0 ]; then log "CUDA is not installed."; else log "CUDA is uninstalled."; fi
+        ;;
+esac
