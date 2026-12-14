@@ -169,8 +169,17 @@ def validate_manifest(manifest, component_id):
     for name, mode in modes.items():
         if not MODE.match(name):
             fail(f"Mode {name} has an invalid name.")
-        require_keys(mode, f"Mode {name}", ("start", "variants"))
-        rel_path(mode["start"], f"Mode {name} start")
+        require_keys(mode, f"Mode {name}", ("variants",), ("start", "links"))
+        if "start" not in mode and "links" not in mode:
+            fail(f"Mode {name} needs a start script or links.")
+        if "start" in mode:
+            rel_path(mode["start"], f"Mode {name} start")
+        links = mode.get("links", {})
+        if not isinstance(links, dict) or len(links) > 4 or "start.sh" in links and "start" in mode:
+            fail(f"Mode {name} links must map at most four names, and not start.sh when start is set.")
+        for link_name, target in links.items():
+            rel_path(link_name, f"Mode {name} link name")
+            rel_path(target, f"Mode {name} link target")
         if (not isinstance(mode["variants"], list) or not mode["variants"]
                 or any(channel not in variants for channel in mode["variants"])):
             fail(f"Mode {name} must list variants the manifest declares.")
@@ -547,12 +556,18 @@ def stop_component(root, venv):
     return True
 
 
-def link_start(root, start):
-    target = inside(root, start)
-    if not os.path.isfile(target):
-        fail(f"The start script {start} is missing.")
-    as_dwemer(["chmod", "+x", target])
-    as_dwemer(["ln", "-sfn", target, os.path.join(root, "start.sh")])
+def link_mode(root, mode):
+    """Point start.sh at the mode's start script and make the mode's other links, such as a config file."""
+    links = dict(mode.get("links", {}))
+    if "start" in mode:
+        links["start.sh"] = mode["start"]
+    for link_name, target in links.items():
+        source = inside(root, target)
+        if not os.path.isfile(source):
+            fail(f"{target} is missing.")
+        if link_name == "start.sh":
+            as_dwemer(["chmod", "+x", source])
+        as_dwemer(["ln", "-sfn", source, inside(root, link_name)])
 
 
 def install(component_id, requested_mode):
@@ -590,10 +605,11 @@ def install(component_id, requested_mode):
         staging = None
         if os.path.lexists(old):
             remove_tree(old)
-        link_start(root, manifest["modes"][mode]["start"])
+        link_mode(root, manifest["modes"][mode])
         if was_running:
             log("Starting the service again")
-            subprocess.run(["/usr/sbin/runuser", "-u", USER, "--", os.path.join(root, "start.sh")],
+            # Like start_env (su dwemer -c start.sh): bash runs it, so start scripts without a shebang work.
+            subprocess.run(["/usr/sbin/runuser", "-u", USER, "--", "/bin/bash", "-c", os.path.join(root, "start.sh")],
                            cwd=root, env=dwemer_env(), stdin=subprocess.DEVNULL)
     except BaseException as error:
         if staging and os.path.lexists(staging):

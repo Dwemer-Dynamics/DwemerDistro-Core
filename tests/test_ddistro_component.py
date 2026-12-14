@@ -63,6 +63,14 @@ class ManifestTests(unittest.TestCase):
         self.check(lambda m: m["models"][0].update(extract="tar.bz2"))
         self.check(lambda m: m.update(smoke="python -c x"))
         self.check(lambda m: m.update(port=80))
+        self.check(lambda m: m["modes"]["cpu"].pop("start"))
+        self.check(lambda m: m["modes"]["cpu"].update(links={"config.yaml": "../outside.yaml"}))
+        self.check(lambda m: m["modes"]["cpu"].update(links={"start.sh": "start-cpu.sh"}))
+
+    def test_mode_with_links_only(self):
+        manifest = copy.deepcopy(MANIFEST)
+        manifest["modes"]["cpu"] = {"links": {"config.yaml": "config-cpu.yaml"}, "variants": ["cpu"]}
+        self.assertIn("links", mod.validate_manifest(manifest, "parakeet")["modes"]["cpu"])
 
     def test_duplicate_keys_rejected(self):
         with self.assertRaises(mod.ComponentError):
