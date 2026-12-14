@@ -1,0 +1,35 @@
+#!/bin/bash
+# Print a Python 3.11 interpreter that can create venvs, installing a private copy when needed.
+# Debian 13 ships only Python 3.13, which the pinned XTTS and Parakeet packages cannot build on.
+set -euo pipefail
+
+PYTHON_DIR="/home/dwemer/.local/share/dwemerdistro-python"
+
+if [ "$(id -u)" -eq 0 ]; then
+    exec runuser -u dwemer -- "$0" "$@"
+fi
+
+# Prints the first Python 3.11 with a working ensurepip; Debian's interpreter lacks it after the 13 upgrade.
+find_python311() {
+    local candidate
+    for candidate in "$PYTHON_DIR"/cpython-3.11*/bin/python3.11 /usr/bin/python3.11; do
+        if [ -x "$candidate" ] && "$candidate" -m ensurepip --version >/dev/null 2>&1; then
+            echo "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if find_python311; then
+    exit 0
+fi
+
+echo "Installing a private Python 3.11 in $PYTHON_DIR..." >&2
+uv_venv="$(mktemp -d)"
+trap 'rm -rf "$uv_venv"' EXIT
+python3 -m venv "$uv_venv" >&2
+"$uv_venv/bin/pip" install --quiet --disable-pip-version-check uv >&2
+UV_PYTHON_INSTALL_DIR="$PYTHON_DIR" UV_PYTHON_BIN_DIR="$PYTHON_DIR/bin" "$uv_venv/bin/uv" python install 3.11 >&2
+
+find_python311 || { echo "Python 3.11 could not be installed." >&2; exit 1; }
