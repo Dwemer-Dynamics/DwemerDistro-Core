@@ -9,6 +9,8 @@ CUDA_VERSION="${1:-auto}"
 BUILD_PARALLEL="${BUILD_PARALLEL:-2}"
 CUDA_INSTALLER="/usr/local/bin/install_cuda_dependencies"
 CUDA_SELECTION_FILE="/var/lib/dwemerdistro/cuda-selection.env"
+HF_MODEL_PAGE="https://huggingface.co/kyutai/pocket-tts"
+HF_PROBE_URL="$HF_MODEL_PAGE/resolve/main/languages/english/embeddings/alba.safetensors"
 
 run_as_dwemer() {
     if [ "$(id -un)" = "dwemer" ]; then
@@ -137,6 +139,17 @@ fi
 
 export LD_LIBRARY_PATH="/usr/lib/wsl/lib:${CUDA_HOME:-/usr/local/cuda}/lib64:${CUDA_HOME:-/usr/local/cuda}/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}"
 
+# Debian's packaged PTX JIT compiler can be older than the Windows driver and crashes CUDA,
+# so the active WSL driver folder (the one sharing the libcuda loader) is searched first.
+# The two paths are separate mounts of the same Windows file, so only the inode matches.
+wsl_cuda_inode="$(stat -Lc %i /usr/lib/wsl/lib/libcuda.so.1 2>/dev/null || true)"
+for wsl_loader in /usr/lib/wsl/drivers/nv*/libcuda_loader.so; do
+    if [ -n "$wsl_cuda_inode" ] && [ "$(stat -Lc %i "$wsl_loader" 2>/dev/null || true)" = "$wsl_cuda_inode" ]; then
+        export LD_LIBRARY_PATH="${wsl_loader%/*}:$LD_LIBRARY_PATH"
+        break
+    fi
+done
+
 mkdir -p speakers
 runtime/bin/audiocpp_server --config server.json >> server.log 2>&1 &
 BASH
@@ -196,11 +209,13 @@ BASH
 }
 
 ensure_hf_token() {
-    if [ -n "${HF_TOKEN:-}" ] || [ -n "${HUGGING_FACE_HUB_TOKEN:-}" ] || [ -f "$BASE_DIR/.cache/huggingface/token" ]; then
+    if [ "${1:-}" != "replace" ] &&
+       { [ -n "${HF_TOKEN:-}" ] || [ -n "${HUGGING_FACE_HUB_TOKEN:-}" ] || [ -f "$BASE_DIR/.cache/huggingface/token" ]; }; then
         return
     fi
 
     echo "PocketTTS model download requires a Hugging Face token with access to the gated model."
+    echo "Accept the model's access terms at $HF_MODEL_PAGE with the account that owns the token."
     read -r -s -p "HF token: " HF_TOKEN
     echo
     export HF_TOKEN
@@ -211,10 +226,51 @@ ensure_hf_token() {
     sudo chmod 600 "$BASE_DIR/.cache/huggingface/token"
 }
 
+# Prints the HTTP status Hugging Face returns for one gated model file, keeping the token off the command line.
+hf_model_access_status() {
+    local token="${HF_TOKEN:-${HUGGING_FACE_HUB_TOKEN:-}}"
+    if [ -z "$token" ]; then
+        token="$(cat "$BASE_DIR/.cache/huggingface/token" 2>/dev/null || true)"
+    fi
+    {
+        if [ -n "$token" ]; then
+            printf 'header = "Authorization: Bearer %s"\n' "$token"
+        fi
+    } | curl -sS -o /dev/null -w '%{http_code}' --location --proto '=https' --range 0-0 --config - "$HF_PROBE_URL" || true
+}
+
+# Checks model access before the long build so a missing grant fails in seconds, offering one token retry.
+require_hf_model_access() {
+    local status
+    status="$(hf_model_access_status)"
+    if [ "$status" != "200" ] && [ "$status" != "206" ] && [ -t 0 ]; then
+        echo "Hugging Face refused the saved token for the PocketTTS model (HTTP $status)."
+        ensure_hf_token replace
+        status="$(hf_model_access_status)"
+    fi
+    case "$status" in
+        200|206)
+            echo "Hugging Face access to the PocketTTS model confirmed."
+            ;;
+        401|403)
+            echo "Hugging Face refused access to the PocketTTS model (HTTP $status)."
+            echo "Sign in at $HF_MODEL_PAGE with the account that owns your token, accept the access terms, then retry."
+            exit 1
+            ;;
+        *)
+            echo "Could not reach the PocketTTS model on Hugging Face (HTTP ${status:-none}). Check the network and retry."
+            exit 1
+            ;;
+    esac
+}
+
 echo "Installing audio.cpp PocketTTS with CUDA $CUDA_VERSION"
 sudo /usr/local/bin/repair_github_cli_keyring
 sudo apt update
 sudo apt-get -y install --no-install-recommends git cmake build-essential ninja-build python3-venv python3-pip
+
+ensure_hf_token
+require_hf_model_access
 
 if [ ! -x "$CUDA_INSTALLER" ]; then
     echo "The minimal CUDA installer is missing at $CUDA_INSTALLER. Update DwemerDistro and retry."
@@ -296,7 +352,6 @@ fi
 rm -rf "$BUILD_PREVIOUS"
 rm -rf "$BUILD_DIR"
 
-ensure_hf_token
 MODEL_VENV="$(run_as_dwemer "mktemp -d '$BASE_DIR/.audiocpp-model-venv.XXXXXX'")"
 run_as_dwemer "cd '$REPO_DIR' && python3 -m venv '$MODEL_VENV' && source '$MODEL_VENV/bin/activate' && pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir pyyaml safetensors numpy && pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu && python3 tools/model_manager.py install pocket_tts --overwrite"
 rm -rf "$MODEL_VENV" "$REPO_DIR/model-venv"
