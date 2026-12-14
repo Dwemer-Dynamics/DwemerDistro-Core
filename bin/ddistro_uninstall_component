@@ -1,6 +1,7 @@
 #!/bin/bash
 # Uninstall the components that ddistro_component does not manage: Higgs TTS 3, Pocket-TTS (GPU / audio.cpp),
-# LM Studio, the .NET 10 Runtime and CUDA. Managed components use ddistro_component uninstall.
+# the .NET 10 Runtime and CUDA. Managed components use ddistro_component uninstall. LM Studio is a core part of
+# DwemerDistro and is never uninstalled.
 #
 #   ddistro_uninstall_component supports <id>          exit status 0 when <id> is one of these (any user)
 #   ddistro_uninstall_component keeps <id>             prints what --keep-data keeps, or nothing (any user)
@@ -10,7 +11,7 @@
 # installed component still needs them. Nothing asks for input; the launcher confirms first.
 set -euo pipefail
 
-COMPONENTS=" higgs audiocpp lmstudio dotnet cuda "
+COMPONENTS=" higgs audiocpp dotnet cuda "
 HOME_DIR=/home/dwemer
 LOCK_PATH=/run/lock/dwemerdistro-components.lock
 
@@ -24,18 +25,18 @@ case "${1:-}" in
         case "$COMPONENTS" in *" $2 "*) exit 0 ;; *) exit 1 ;; esac
         ;;
     keeps)
+        # No component here keeps data a reinstall reuses; the launcher asks the keep-data question only when this
+        # prints something, and --keep-data stays accepted for launchers that pass it.
         [ $# -eq 2 ] || usage
-        [ "$2" != lmstudio ] || echo "downloaded models ($HOME_DIR/.lmstudio/models)"
         exit 0
         ;;
 esac
 
 component="${1:-}"
+[ "$component" != lmstudio ] || fail "LM Studio is a core part of DwemerDistro and is not uninstalled."
 case "$COMPONENTS" in *" $component "*) ;; *) usage ;; esac
-keep_data=0
 case "${2:-}" in
-    "") ;;
-    --keep-data) keep_data=1 ;;
+    ""|--keep-data) ;;
     *) usage ;;
 esac
 [ $# -le 2 ] || usage
@@ -115,28 +116,6 @@ case "$component" in
         fi
         remove_home_folder "$root"
         log "Pocket-TTS (GPU / audio.cpp) is uninstalled."
-        ;;
-
-    lmstudio)
-        root="$HOME_DIR/.lmstudio"
-        [ -e "$root" ] || [ -e /etc/sudoers.d/dwemerdistro-lmstudio ] || { log "LM Studio is not installed."; exit 0; }
-        exec 8>/var/lock/dwemerdistro-lmstudio-install.lock
-        flock -n 8 || fail "LM Studio installation is running; uninstall it after the installation finishes."
-        stop_processes_under "$root"
-        # The web panel may no longer run the LM Studio helper as dwemer.
-        rm -f /etc/sudoers.d/dwemerdistro-lmstudio
-        rm -rf --one-file-system /opt/dwemerdistro-lmstudio
-        if [ -e "$root" ]; then
-            [ ! -L "$root" ] || fail "$root is a link; it was left unchanged."
-            if [ "$keep_data" -eq 1 ] && [ -d "$root/models" ]; then
-                find "$root" -mindepth 1 -maxdepth 1 ! -name models -exec rm -rf --one-file-system -- {} +
-                log "Kept your downloaded models in $root/models."
-            else
-                remove_home_folder "$root"
-            fi
-        fi
-        rm -f "$HOME_DIR/.lmstudio-home-pointer"
-        log "LM Studio is uninstalled."
         ;;
 
     dotnet)
