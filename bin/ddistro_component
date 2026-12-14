@@ -864,7 +864,7 @@ def status(component_id=None):
             state = receipt["state"]
             if state == "installing" and not install_running():
                 state = "interrupted"
-        item = {"id": cid, "managed": True, "state": state, "pinned_commit": entry["commit"]}
+        item = {"id": cid, "managed": True, "state": state, "pinned_commit": entry["commit"], "root": entry["root"]}
         if receipt and receipt["state"] == "ready":
             item.update({key: receipt.get(key) for key in ("mode", "variant", "python", "commit", "updated_at")})
             item["update_available"] = receipt.get("commit") != entry["commit"]
