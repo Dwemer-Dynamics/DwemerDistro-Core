@@ -16,6 +16,10 @@ Root runs apt and owns the receipts in /var/lib/dwemerdistro/components; git, uv
 the post-install step and the smoke test run as dwemer. A new venv is built beside the current
 one and replaces it only after the smoke test passes, so a failed install or update leaves the
 previous install working. Nothing asks for input; the launcher passes the mode.
+
+Venv files are hardlinks into dwemer's shared uv cache. A post_install step must therefore replace
+any file it changes (write a new file, then rename it over the old one) and never edit one in
+place, or the change leaks into the cache and every other venv built from it.
 """
 import fcntl
 import hashlib
