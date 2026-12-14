@@ -5,6 +5,7 @@
   ddistro_component uninstall <id> [--remove-data]             (root)
   ddistro_component status [<id>]                              (any user; JSON)
   ddistro_component supports <id> | managed <id>               (any user; exit status)
+  ddistro_component keeps <id>                                 (any user; the data folders uninstall keeps)
 
 Sources: /usr/local/lib/dwemerdistro/component-sources.json, root-owned, pins each supported
 component to a repository commit and the SHA-256 of its ddistro-component.json manifest.
@@ -525,7 +526,7 @@ def pinned_manifest(component_id, entry):
         raw = as_dwemer(["git", "show", f"{entry['commit']}:{MANIFEST_NAME}"], cwd=root, capture=True)
         return checked_manifest(raw.encode("utf-8"), entry, component_id)
     except ComponentError as error:
-        log(f"The pinned manifest could not be read ({error}); removing only {root}.")
+        log(f"The pinned manifest could not be read ({error}).")
         return None
 
 
@@ -629,6 +630,11 @@ def stop_component(root, venv):
     return True
 
 
+def mode_entry_points(mode):
+    """The names a mode links in the component folder: start.sh for a start script, then its link names."""
+    return (["start.sh"] if "start" in mode else []) + list(mode.get("links", {}))
+
+
 def current_mode(manifest, root):
     """The mode an existing installation's links already select, so taking it over keeps the player's choice."""
     for name, mode in manifest["modes"].items():
@@ -693,8 +699,10 @@ def install(component_id, requested_mode, quick=False):
     channels = available_channels(gpu_info())
     ready = previous if previous and previous.get("state") == "ready" else None
     # conf.sh disables a start-script component by removing start.sh; an update leaves it disabled.
-    disabled = bool(ready) and "start" in manifest["modes"].get(ready.get("mode"), {}) and not os.path.lexists(
-        inside(root, "start.sh"))
+    # conf.sh disables a component by removing its mode's entry points (start.sh, or a link such as
+    # LocalWhisper's config.yaml); an update leaves it disabled.
+    ready_mode = manifest["modes"].get(ready.get("mode")) if ready else None
+    disabled = bool(ready_mode) and not any(os.path.lexists(inside(root, name)) for name in mode_entry_points(ready_mode))
     detected = None if requested_mode else current_mode(manifest, root) or (ready or {}).get("mode")
     try:
         mode, channel = choose(manifest, requested_mode or detected, channels)
@@ -785,7 +793,21 @@ def uninstall(component_id, remove_data):
     entry = source(component_id)
     root = entry["root"]
     receipt = read_receipt(component_id)
+    if receipt is None and not os.path.lexists(root):
+        log(f"{component_id} is not installed.")
+        return
+    if receipt is None and not os.path.isdir(os.path.join(root, ".git")):
+        # What an earlier uninstall kept: never cleared without --remove-data.
+        if not remove_data:
+            log(f"{component_id} is not installed; the data kept in {root} was left unchanged.")
+            return
+        remove_tree(root)
+        log(f"Removed the data kept in {root}.")
+        return
     manifest = None if receipt and receipt.get("venv") else pinned_manifest(component_id, entry)
+    if receipt is None and manifest is None:
+        fail(f"The {component_id} manifest could not be read, so its data folders are unknown; nothing was "
+             "changed. Check the network connection and try again.")
     venv = (receipt or {}).get("venv") or (venv_path(manifest, root) if manifest else None)
     stop_component(root, venv or root)
     web = (manifest or {}).get("web_link")
@@ -850,6 +872,24 @@ def install_running():
         os.close(fd)
 
 
+def keeps(component_id):
+    """The top-level data folders an uninstall of component_id keeps, read without network or changes."""
+    entry = sources().get(component_id)
+    if entry is None:
+        return []
+    receipt = read_receipt(component_id)
+    data = (receipt or {}).get("data")
+    if data is None and os.path.isdir(os.path.join(entry["root"], ".git")):
+        shown = subprocess.run(["git", "-C", entry["root"], "show", f"{entry['commit']}:{MANIFEST_NAME}"],
+                               capture_output=True, timeout=30)
+        if shown.returncode == 0:
+            try:
+                data = checked_manifest(shown.stdout, entry, component_id).get("data", [])
+            except ComponentError:
+                data = None
+    return sorted({posixpath.normpath(path).split("/")[0] for path in data or []})
+
+
 def status(component_id=None):
     entries = sources()
     ids = [component_id] if component_id else sorted(entries)
@@ -889,6 +929,11 @@ def main(argv):
     command, args = argv[1], argv[2:]
     if command == "status":
         status(args[0] if args else None)
+        return 0
+    if command == "keeps":
+        if len(args) != 1:
+            fail("Usage: ddistro_component keeps <id>")
+        print(", ".join(keeps(args[0])))
         return 0
     if command in ("supports", "managed"):
         if len(args) != 1:

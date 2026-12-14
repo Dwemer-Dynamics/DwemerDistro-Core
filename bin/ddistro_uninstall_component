@@ -124,6 +124,10 @@ case "$component" in
         ! installed_package dotnet-sdk-10.0 ||
             fail "The .NET 10 SDK is installed and needs this runtime (Reign uses it); nothing was changed."
         ! pgrep -x dotnet >/dev/null || fail "A .NET server is running. Stop it, then uninstall again."
+        # Mirthwood: Echoes runs on this runtime; its app service declaration and runtime show it is installed.
+        if [ -f /etc/dwemerdistro/app-services.d/mirthwood-echoes.json ] && [ -e /opt/mirthwood-echoes/current ]; then
+            fail "Mirthwood: Echoes is installed and needs this runtime; nothing was changed."
+        fi
         # The runtime and the .NET packages apt installed only for it; other packages are left alone.
         mapfile -t packages < <(
             { echo aspnetcore-runtime-10.0
@@ -151,7 +155,22 @@ case "$component" in
             grep -E '^(cuda-[a-z0-9-]+-[0-9]+-[0-9]+|cuda-toolkit(-[0-9]+(-[0-9]+)?)?(-config-common)?|libnvvm(-dev)?-[0-9]+-[0-9]+|libnvptxcompiler(-dev)?-[0-9]+-[0-9]+|libcublas(-dev)?-[0-9]+-[0-9]+|libcufft(-dev)?-[0-9]+-[0-9]+|libcufile(-dev)?-[0-9]+-[0-9]+|libcurand(-dev)?-[0-9]+-[0-9]+|libcusolver(-dev)?-[0-9]+-[0-9]+|libcusparse(-dev)?-[0-9]+-[0-9]+|libnpp(-dev)?-[0-9]+-[0-9]+|libnvjitlink(-dev)?-[0-9]+-[0-9]+|libnvjpeg(-dev)?-[0-9]+-[0-9]+|libnvfatbin(-dev)?-[0-9]+-[0-9]+|nsight-(compute|systems)-[0-9.-]+|gds-tools-[0-9]+-[0-9]+)$' |
             grep -v '^cuda-keyring$' || true)
         [ "${#packages[@]}" -eq 0 ] || purge_only "${packages[@]}"
-        rm -f /var/lib/dwemerdistro/cuda-selection.env "$HOME_DIR/.cuda_config"
+        # Keep the GPU choice: managed components pick their PyTorch build from that GPU and start_env limits
+        # services to it (~/.cuda_config, written by the launcher's GPU picker, is left as it is). Only the
+        # toolkit lines go, so nothing reads a CUDA_HOME that no longer exists.
+        state=/var/lib/dwemerdistro/cuda-selection.env
+        if [ -f "$state" ] && [ ! -L "$state" ]; then
+            kept="$(grep -E '^(CUDA_GPU_INDEX|CUDA_COMPUTE_CAPABILITY)=' "$state" || true)"
+            if [ -n "$kept" ]; then
+                temp="$(mktemp /var/lib/dwemerdistro/.cuda-selection.XXXXXX)"
+                printf '%s\n' "$kept" > "$temp"
+                chown root:root "$temp"
+                chmod 0644 "$temp"
+                mv -f "$temp" "$state"
+            else
+                rm -f "$state"
+            fi
+        fi
         if [ "${#packages[@]}" -eq 0 ]; then log "CUDA is not installed."; else log "CUDA is uninstalled."; fi
         ;;
 esac
