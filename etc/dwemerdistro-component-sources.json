@@ -24,6 +24,18 @@
       "commit": "41b1cfc8714bf7e032cbf32d5470ce541d49eae5",
       "root": "/home/dwemer/remote-faster-whisper",
       "manifest_sha256": "54313fce6bf2c9575a2d558776c968cb398fa6bda88bb01f1b96354b960c6777"
+    },
+    "chatterbox": {
+      "repo": "https://github.com/Dwemer-Dynamics/chatterbox",
+      "commit": "f52e82f552fd8f00a7384729140700a986147244",
+      "root": "/home/dwemer/chatterbox",
+      "manifest_sha256": "3781c101211d355714145a43c3087bab8e1e065caa843ecdf485f1ac48ab2176"
+    },
+    "pipertts": {
+      "repo": "https://github.com/Dwemer-Dynamics/Piper-TTS-CHIM",
+      "commit": "6ab175d23b08cbd1a232a29ae67d9ea4083ac63f",
+      "root": "/home/dwemer/piper",
+      "manifest_sha256": "4eade3c4947e49c24537db388032eb3df7a8715b5766f437d5b37158fc5f14e5"
     }
   }
 }
