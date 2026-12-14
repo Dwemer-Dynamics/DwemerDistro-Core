@@ -66,6 +66,18 @@ class ManifestTests(unittest.TestCase):
         self.check(lambda m: m["modes"]["cpu"].pop("start"))
         self.check(lambda m: m["modes"]["cpu"].update(links={"config.yaml": "../outside.yaml"}))
         self.check(lambda m: m["modes"]["cpu"].update(links={"start.sh": "start-cpu.sh"}))
+        self.check(lambda m: m.update(package="yes"))
+        self.check(lambda m: m.update(port_file=".port"))
+        self.check(lambda m: m.update(port_file="../.port", legacy_port=8020))
+        self.check(lambda m: m.update(legacy_port=8020))
+        self.check(lambda m: m.update(web_link={"name": "../www", "target": "web"}))
+        self.check(lambda m: m.update(web_link={"name": "Panel", "target": "/etc"}))
+
+    def test_package_and_port_file(self):
+        manifest = copy.deepcopy(MANIFEST)
+        manifest.update(package=True, port_file=".dwemerdistro-port", legacy_port=8020,
+                        web_link={"name": "OmniVoice", "target": "web"})
+        self.assertTrue(mod.validate_manifest(manifest, "parakeet")["package"])
 
     def test_mode_with_links_only(self):
         manifest = copy.deepcopy(MANIFEST)
@@ -98,10 +110,11 @@ class SourcesTests(unittest.TestCase):
 
 class SelectionTests(unittest.TestCase):
     def test_channels_follow_driver_and_capability(self):
-        self.assertEqual(mod.available_channels(((616, 92), (8, 9))), ["cu130", "cu128", "cpu"])
+        self.assertEqual(mod.available_channels(((616, 92), (8, 9))), ["cu130", "cu128", "cu126", "cpu"])
         self.assertEqual(mod.available_channels(((575, 0), (12, 0))), ["cu128", "cpu"])
         self.assertEqual(mod.available_channels(((560, 0), (8, 6))), ["cpu"])
         self.assertEqual(mod.available_channels(((535, 0), (6, 1))), ["cu118", "cpu"])
+        self.assertEqual(mod.available_channels(((581, 0), (6, 1))), ["cu126", "cu118", "cpu"])
         self.assertEqual(mod.available_channels(None), ["cpu"])
 
     def test_choose_mode_and_variant(self):
@@ -113,6 +126,11 @@ class SelectionTests(unittest.TestCase):
             mod.choose(manifest, "gpu", ["cpu"])
         with self.assertRaises(mod.ComponentError):
             mod.choose(manifest, "deepspeed", ["cu130", "cpu"])
+        # A GPU this mode's variants do not cover falls back to the CPU default unless the mode was asked for.
+        manifest["modes"]["gpu"]["variants"] = ["cu130"]
+        self.assertEqual(mod.choose(manifest, None, ["cu128", "cpu"]), ("cpu", "cpu"))
+        with self.assertRaises(mod.ComponentError):
+            mod.choose(manifest, "gpu", ["cu128", "cpu"])
 
     def test_paths_stay_inside_the_component(self):
         self.assertEqual(mod.inside("/home/dwemer/x", "models/a"), "/home/dwemer/x/models/a")

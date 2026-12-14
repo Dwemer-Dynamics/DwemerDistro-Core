@@ -24,6 +24,30 @@
       "commit": "41b1cfc8714bf7e032cbf32d5470ce541d49eae5",
       "root": "/home/dwemer/remote-faster-whisper",
       "manifest_sha256": "54313fce6bf2c9575a2d558776c968cb398fa6bda88bb01f1b96354b960c6777"
+    },
+    "chatterbox": {
+      "repo": "https://github.com/Dwemer-Dynamics/chatterbox",
+      "commit": "744a4a39383d73adbb33aef9a1976b172e4316cb",
+      "root": "/home/dwemer/chatterbox",
+      "manifest_sha256": "3781c101211d355714145a43c3087bab8e1e065caa843ecdf485f1ac48ab2176"
+    },
+    "pipertts": {
+      "repo": "https://github.com/Dwemer-Dynamics/Piper-TTS-CHIM",
+      "commit": "86bca4fef6fdf3c437748339493b984740f76901",
+      "root": "/home/dwemer/piper",
+      "manifest_sha256": "4eade3c4947e49c24537db388032eb3df7a8715b5766f437d5b37158fc5f14e5"
+    },
+    "pockettts": {
+      "repo": "https://github.com/Dwemer-Dynamics/pocket-tts",
+      "commit": "c19eb83cb77ee80b5e6f7a092ff13f6709b2c2fc",
+      "root": "/home/dwemer/pocket-tts",
+      "manifest_sha256": "468bf054b73c3d48554f531ea4c337b65b6490f66b108e92711987330cafc251"
+    },
+    "omnivoice": {
+      "repo": "https://github.com/Dwemer-Dynamics/omnivoice-tts",
+      "commit": "fa72f0ad01ef9e124a382b41bbb96b3d9c8c2ef1",
+      "root": "/home/dwemer/omnivoice-tts",
+      "manifest_sha256": "eb9412537cbdf9c96f280a0653b6fdc7170de0d33f564c6543712851f75a21e9"
     }
   }
 }

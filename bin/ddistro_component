@@ -9,13 +9,19 @@
 Sources: /usr/local/lib/dwemerdistro/component-sources.json, root-owned, pins each supported
 component to a repository commit and the SHA-256 of its ddistro-component.json manifest.
 The manifest declares the Python version, one hashed uv lock file per PyTorch channel (cu130,
-cu128, cu118, cpu), apt packages, checksum-verified models, run modes (each links an existing
-start script as start.sh), a smoke test and the data folders that uninstall keeps.
+cu128, cu126, cu118, cpu), apt packages, checksum-verified models, run modes (each links an existing
+start script as start.sh), a smoke test and the data folders that uninstall keeps. "package": true
+also installs the repository's own package (without dependencies; the lock holds them), and
+"port_file" names a file that keeps the service port: "port" for a fresh install, "legacy_port"
+when an older install already exists, so existing setups keep their port. "web_link" publishes
+a folder of the component under /var/www/html/<name>, for a web control panel.
 
 Root runs apt and owns the receipts in /var/lib/dwemerdistro/components; git, uv, downloads,
 the post-install step and the smoke test run as dwemer. A new venv is built beside the current
 one and replaces it only after the smoke test passes, so a failed install or update leaves the
-previous install working. Nothing asks for input; the launcher passes the mode.
+previous install working. Nothing asks for input; the launcher passes the mode. Without --mode, an
+update keeps the mode the component's links select (conf.sh changes them), then the receipt's mode;
+when only the mode changed and the venv still fits, it relinks without rebuilding.
 
 Venv files are hardlinks into dwemer's shared uv cache. A post_install step must therefore replace
 any file it changes (write a new file, then rename it over the old one) and never edit one in
@@ -43,6 +49,7 @@ CUDA_SELECTION = "/var/lib/dwemerdistro/cuda-selection.env"
 UV_HELPER = "/usr/local/bin/ddistro_uv"
 USER = "dwemer"
 HOME = "/home/dwemer"
+WEB_ROOT = "/var/www/html"
 MANIFEST_NAME = "ddistro-component.json"
 MAX_JSON_BYTES = 65536
 
@@ -55,9 +62,10 @@ REL_PATH = re.compile(r"^(?!/)(?!.*(?:^|/)\.\.?(?:/|$))[A-Za-z0-9._/-]{1,200}\Z"
 APT_NAME = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,62}\Z")
 PYTHON = re.compile(r"^3\.(?:1[0-3])\Z")
 MODE = re.compile(r"^[a-z][a-z0-9_]{0,15}\Z")
-CHANNELS = ("cu130", "cu128", "cu118", "cpu")
+WEB_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}\Z")
+CHANNELS = ("cu130", "cu128", "cu126", "cu118", "cpu")
 # Minimum NVIDIA driver for each PyTorch CUDA wheel channel.
-CHANNEL_DRIVERS = {"cu130": (580, 65), "cu128": (570, 26), "cu118": (520, 61)}
+CHANNEL_DRIVERS = {"cu130": (580, 65), "cu128": (570, 26), "cu126": (560, 35), "cu118": (520, 61)}
 STATES = ("installing", "ready", "failed")
 
 
@@ -147,7 +155,8 @@ def validate_manifest(manifest, component_id):
     """Check a component manifest against the schema; returns it unchanged."""
     require_keys(manifest, "Manifest",
                  ("schema_version", "id", "python", "venv", "variants", "modes", "default_mode", "smoke"),
-                 ("name", "apt", "models", "post_install", "port", "health", "data"))
+                 ("name", "apt", "models", "post_install", "port", "health", "data", "package", "port_file",
+                  "legacy_port", "web_link"))
     if manifest["schema_version"] != 1 or manifest["id"] != component_id:
         fail(f"The manifest must be schema_version 1 for {component_id}.")
     if not isinstance(manifest["python"], str) or not PYTHON.match(manifest["python"]):
@@ -214,6 +223,21 @@ def validate_manifest(manifest, component_id):
     port = manifest.get("port")
     if port is not None and (not isinstance(port, int) or not 1024 <= port <= 65535):
         fail("The manifest port must be 1024 to 65535.")
+    if not isinstance(manifest.get("package", False), bool):
+        fail("The manifest package must be true or false.")
+    if "port_file" in manifest:
+        rel_path(manifest["port_file"], "port_file")
+        legacy = manifest.get("legacy_port")
+        if port is None or not isinstance(legacy, int) or not 1024 <= legacy <= 65535:
+            fail("port_file needs port and legacy_port, each 1024 to 65535.")
+    elif "legacy_port" in manifest:
+        fail("legacy_port needs port_file.")
+    if "web_link" in manifest:
+        web = manifest["web_link"]
+        require_keys(web, "web_link", ("name", "target"))
+        if not isinstance(web["name"], str) or not WEB_NAME.match(web["name"]):
+            fail("web_link name must be a short folder name.")
+        rel_path(web["target"], "web_link target")
     health = manifest.get("health")
     if health is not None and (not isinstance(health, str) or not re.match(r"^/[A-Za-z0-9._/-]{0,63}\Z", health)):
         fail("The manifest health path must start with /.")
@@ -288,7 +312,10 @@ def available_channels(gpu):
         driver, compute = gpu
         if compute >= (7, 5):
             channels += [c for c in ("cu130", "cu128") if driver >= CHANNEL_DRIVERS[c]]
-        elif compute >= (5, 0) and driver >= CHANNEL_DRIVERS["cu118"]:
+        # cu126 serves components pinned to PyTorch 2.6, whose wheels have no RTX 50-series (10.0+) kernels.
+        if (5, 0) <= compute < (10, 0) and driver >= CHANNEL_DRIVERS["cu126"]:
+            channels.append("cu126")
+        if (5, 0) <= compute < (7, 5) and driver >= CHANNEL_DRIVERS["cu118"]:
             channels.append("cu118")
     channels.append("cpu")
     return channels
@@ -298,6 +325,9 @@ def choose(manifest, requested_mode, channels):
     """Pick (mode, channel): the requested or default mode, then its best available variant."""
     gpu_ready = any(channel != "cpu" for channel in channels)
     mode = requested_mode or manifest["default_mode"]["gpu" if gpu_ready else "cpu"]
+    # The default GPU mode may need a channel this GPU lacks (an older PyTorch on a newer card); use the CPU default.
+    if not requested_mode and not set(channels) & set(manifest["modes"][mode]["variants"]):
+        mode = manifest["default_mode"]["cpu"]
     if mode not in manifest["modes"]:
         fail(f"{manifest['id']} has no mode {mode}; choose one of {', '.join(manifest['modes'])}.")
     for channel in channels:
@@ -425,6 +455,30 @@ def checked_manifest(raw, entry, component_id):
     return validate_manifest(parse_json(raw, MANIFEST_NAME), component_id)
 
 
+def restore_kept_data_checkout(component_id, entry):
+    """Make a folder that holds only the data an uninstall kept a checkout again, keeping those files."""
+    root = entry["root"]
+    clone = root + ".clone"
+    if os.path.lexists(clone):
+        remove_tree(clone)
+    as_dwemer(["git", "clone", "--quiet", "--no-checkout", entry["repo"], clone])
+    try:
+        fetch_commit(dict(entry, root=clone))
+        raw = as_dwemer(["git", "show", f"{entry['commit']}:{MANIFEST_NAME}"], cwd=clone, capture=True)
+        manifest = checked_manifest(raw.encode("utf-8"), entry, component_id)
+        kept = {posixpath.normpath(path).split("/")[0] for path in manifest.get("data", [])}
+        if set(os.listdir(root)) - kept:
+            fail(f"{root} exists but is not a Git checkout; it was left unchanged.")
+        as_dwemer(["mv", os.path.join(clone, ".git"), os.path.join(root, ".git")])
+    finally:
+        if os.path.lexists(clone):
+            remove_tree(clone)
+    log(f"Reusing the data kept in {root}")
+    as_dwemer(["git", "reset", "--quiet", entry["commit"]], cwd=root)
+    # Write back only the files the folder lacks, so kept data is never overwritten.
+    as_dwemer(["/bin/sh", "-c", "git ls-files --deleted -z | git checkout-index -z --stdin"], cwd=root)
+
+
 def checkout(component_id, entry):
     """Bring the component folder to the pinned commit as dwemer, refusing to touch local edits."""
     root = entry["root"]
@@ -434,9 +488,21 @@ def checkout(component_id, entry):
         log(f"Cloning {entry['repo']} into {root}")
         as_dwemer(["git", "clone", "--quiet", "--no-checkout", entry["repo"], root])
     elif not os.path.isdir(os.path.join(root, ".git")):
-        fail(f"{root} exists but is not a Git checkout; it was left unchanged.")
+        restore_kept_data_checkout(component_id, entry)
     else:
-        dirty = as_dwemer(["git", "-c", "core.fileMode=false", "status", "--porcelain", "--untracked-files=no"],
+        # Modes replace start.sh and their link names with symlinks, and data folders belong to the user;
+        # some repositories track files in both.
+        managed = {"start.sh"}
+        try:
+            with open(os.path.join(root, MANIFEST_NAME), encoding="utf-8") as handle:
+                current = json.load(handle)
+            for mode in current["modes"].values():
+                managed.update(name for name in mode.get("links", {}) if REL_PATH.match(name))
+            managed.update(path for path in current.get("data", []) if REL_PATH.match(path))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        dirty = as_dwemer(["git", "-c", "core.fileMode=false", "status", "--porcelain", "--untracked-files=no", "--",
+                           ".", *(f":(exclude,literal){name}" for name in sorted(managed))],
                           cwd=root, capture=True).strip()
         if dirty:
             fail(f"{root} has local changes, which were left unchanged:\n{dirty}")
@@ -513,6 +579,10 @@ def build_venv(manifest, root, channel, uv, staging):
     if variant.get("no_deps"):
         argv.append("--no-deps")
     as_dwemer(argv, cwd=root)
+    if manifest.get("package"):
+        log("Installing the component's own package")
+        as_dwemer([uv, "pip", "install", "--quiet", "--python", os.path.join(staging, "bin", "python"), "--no-deps",
+                   root], cwd=root)
 
 
 def component_pids(root, venv):
@@ -569,6 +639,27 @@ def current_mode(manifest, root):
     return None
 
 
+def publish_web_link(root, web):
+    """As root, point /var/www/html/<name> at the component's web folder; never replaces a real folder."""
+    link = os.path.join(WEB_ROOT, web["name"])
+    if not os.path.isdir(WEB_ROOT):
+        log(f"{WEB_ROOT} is missing; the web control panel was not published.")
+        return None
+    if os.path.lexists(link) and not os.path.islink(link):
+        log(f"{link} already exists and is not a link; the web control panel was not published.")
+        return None
+    if os.path.islink(link):
+        os.remove(link)
+    os.symlink(inside(root, web["target"]), link)
+    return link
+
+
+def remove_web_link(link, root):
+    """Remove a published web link, only when it is a link into the component folder."""
+    if link and os.path.islink(link) and os.readlink(link).startswith(root + "/"):
+        os.remove(link)
+
+
 def link_mode(root, mode):
     """Point start.sh at the mode's start script and make the mode's other links, such as a config file."""
     links = dict(mode.get("links", {}))
@@ -583,14 +674,25 @@ def link_mode(root, mode):
         as_dwemer(["ln", "-sfn", source, inside(root, link_name)])
 
 
-def install(component_id, requested_mode):
+def start_service(root):
+    log("Starting the service again")
+    # Like start_env (su dwemer -c start.sh): bash runs it, so start scripts without a shebang work.
+    subprocess.run(["/usr/sbin/runuser", "-u", USER, "--", "/bin/bash", "-c", os.path.join(root, "start.sh")],
+                   cwd=root, env=dwemer_env(), stdin=subprocess.DEVNULL)
+
+
+def install(component_id, requested_mode, quick=False):
     entry = source(component_id)
     previous = read_receipt(component_id)
     uv = uv_binary()
     manifest = checkout(component_id, entry)
     root = entry["root"]
     channels = available_channels(gpu_info())
-    detected = None if requested_mode or previous else current_mode(manifest, root)
+    ready = previous if previous and previous.get("state") == "ready" else None
+    # conf.sh disables a start-script component by removing start.sh; an update leaves it disabled.
+    disabled = bool(ready) and "start" in manifest["modes"].get(ready.get("mode"), {}) and not os.path.lexists(
+        inside(root, "start.sh"))
+    detected = None if requested_mode else current_mode(manifest, root) or (ready or {}).get("mode")
     try:
         mode, channel = choose(manifest, requested_mode or detected, channels)
     except ComponentError:
@@ -598,10 +700,26 @@ def install(component_id, requested_mode):
             raise
         log(f"The current {detected} mode does not suit this machine; using the default mode.")
         mode, channel = choose(manifest, None, channels)
+    lock = inside(root, manifest["variants"][channel]["lock"])
+    target = venv_path(manifest, root)
+    if (quick and ready and ready.get("commit") == entry["commit"] and ready.get("variant") == channel
+            and ready.get("lock_sha256") == sha256_file(lock) and os.path.exists(os.path.join(target, "bin", "python"))):
+        if ready.get("mode") == mode:
+            log(f"{component_id} is up to date ({mode}, {channel}).")
+            return
+        log(f"Switching {component_id} to {mode} mode; its {channel} environment already fits.")
+        was_running = stop_component(root, target)
+        link_mode(root, manifest["modes"][mode])
+        write_receipt(component_id, dict(ready, mode=mode, updated_at=now()))
+        if was_running:
+            start_service(root)
+        log(f"{component_id} is installed ({mode}, {channel}).")
+        return
     log(f"Installing {component_id} in {mode} mode ({channel})")
     write_receipt(component_id, {"schema_version": 1, "id": component_id, "state": "installing", "updated_at": now(),
                                  "previous": previous})
     staging = venv_path(manifest, root) + ".new"
+    fresh = not os.path.lexists(venv_path(manifest, root))
     try:
         install_apt(manifest.get("apt", []))
         fetch_models(manifest, root, mode)
@@ -626,12 +744,18 @@ def install(component_id, requested_mode):
         staging = None
         if os.path.lexists(old):
             remove_tree(old)
-        link_mode(root, manifest["modes"][mode])
-        if was_running:
-            log("Starting the service again")
-            # Like start_env (su dwemer -c start.sh): bash runs it, so start scripts without a shebang work.
-            subprocess.run(["/usr/sbin/runuser", "-u", USER, "--", "/bin/bash", "-c", os.path.join(root, "start.sh")],
-                           cwd=root, env=dwemer_env(), stdin=subprocess.DEVNULL)
+        if disabled:
+            log(f"{component_id} stays disabled; enable it in its configuration.")
+        else:
+            link_mode(root, manifest["modes"][mode])
+        if manifest.get("port_file") and not os.path.lexists(inside(root, manifest["port_file"])):
+            port = manifest["port"] if fresh else manifest["legacy_port"]
+            as_dwemer(["/bin/sh", "-c", 'printf "%s\\n" "$1" > "$2"', "sh", str(port),
+                       inside(root, manifest["port_file"])])
+            log(f"The service uses port {port}.")
+        web_link = publish_web_link(root, manifest["web_link"]) if manifest.get("web_link") else None
+        if was_running and not disabled:
+            start_service(root)
     except BaseException as error:
         if staging and os.path.lexists(staging):
             remove_tree(staging)
@@ -641,12 +765,13 @@ def install(component_id, requested_mode):
             write_receipt(component_id, {"schema_version": 1, "id": component_id, "state": "failed",
                                          "updated_at": now(), "error": str(error)[:500]})
         raise
-    lock = inside(root, manifest["variants"][channel]["lock"])
     write_receipt(component_id, {
         "schema_version": 1, "id": component_id, "state": "ready", "updated_at": now(),
         "commit": entry["commit"], "manifest_sha256": entry["manifest_sha256"], "lock_sha256": sha256_file(lock),
         "mode": mode, "variant": channel, "python": manifest["python"], "root": root,
         "venv": venv_path(manifest, root), "port": manifest.get("port"), "health": manifest.get("health"),
+        "port_file": inside(root, manifest["port_file"]) if manifest.get("port_file") else None,
+        "web_link": web_link,
         "models": [inside(root, m["dest"]) for m in manifest.get("models", [])
                    if not m.get("modes") or mode in m["modes"]],
         "data": manifest.get("data", [])})
@@ -660,6 +785,8 @@ def uninstall(component_id, remove_data):
     manifest = None if receipt and receipt.get("venv") else pinned_manifest(component_id, entry)
     venv = (receipt or {}).get("venv") or (venv_path(manifest, root) if manifest else None)
     stop_component(root, venv or root)
+    web = (manifest or {}).get("web_link")
+    remove_web_link((receipt or {}).get("web_link") or (os.path.join(WEB_ROOT, web["name"]) if web else None), root)
     if venv and venv != root:
         for path in (venv, venv + ".new", venv + ".old"):
             if os.path.lexists(path):
@@ -679,6 +806,20 @@ def uninstall(component_id, remove_data):
 
 
 # ---------------------------------------------------------------- status
+
+
+def service_port(receipt):
+    """The receipt's port, or the port its component's port file now holds."""
+    path = receipt.get("port_file")
+    if path:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                value = handle.read(16).strip()
+            if value.isdigit() and 1 <= int(value) <= 65535:
+                return int(value)
+        except OSError:
+            pass
+    return receipt.get("port")
 
 
 def probe(port, path):
@@ -727,7 +868,8 @@ def status(component_id=None):
         if receipt and receipt["state"] == "ready":
             item.update({key: receipt.get(key) for key in ("mode", "variant", "python", "commit", "updated_at")})
             item["update_available"] = receipt.get("commit") != entry["commit"]
-            item["service"] = probe(receipt.get("port"), receipt.get("health"))
+            item["port"] = service_port(receipt)
+            item["service"] = probe(item["port"], receipt.get("health"))
         elif receipt and receipt["state"] == "failed":
             item["error"] = receipt.get("error")
         result.append(item)
@@ -774,9 +916,7 @@ def main(argv):
                 if len(options) != 2 or options[0] != "--mode" or not MODE.match(options[1]):
                     fail(f"Usage: ddistro_component {command} <id> [--mode MODE]")
                 mode = options[1]
-            elif command != "install":
-                mode = (read_receipt(component_id) or {}).get("mode")
-            install(component_id, mode)
+            install(component_id, mode, quick=command == "update")
     return 0
 
 

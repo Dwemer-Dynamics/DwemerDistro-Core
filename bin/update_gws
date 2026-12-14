@@ -598,15 +598,25 @@ run_preserved_updates() {
         preserve_component "DWEMER DASHBOARD" "$dashboard" "" https://github.com/Dwemer-Dynamics/Dwemer-Dashboard.git
     fi
 
-    # pip only runs in a normal update; an update that changes the requirements is left for it.
-    preserve_component "MINI-ME & TXT2VEC" /home/dwemer/minime-t5 requirements.txt \
-        https://github.com/Dwemer-Dynamics/minime-t5.git https://github.com/abeiro/minime-t5.git
+    if component_managed minime; then
+        printf "[SKIP] MINI-ME & TXT2VEC is managed by ddistro_component.\n"
+    else
+        # pip only runs in a normal update; an update that changes the requirements is left for it.
+        preserve_component "MINI-ME & TXT2VEC" /home/dwemer/minime-t5 requirements.txt \
+            https://github.com/Dwemer-Dynamics/minime-t5.git https://github.com/abeiro/minime-t5.git
+    fi
     preserve_component "MELO-TTS" /home/dwemer/MeloTTS "" \
         https://github.com/Dwemer-Dynamics/MeloTTS.git https://github.com/abeiro/MeloTTS.git
-    preserve_component "LOCALWHISPER" /home/dwemer/remote-faster-whisper "" \
-        https://github.com/Dwemer-Dynamics/remote-faster-whisper.git https://github.com/abeiro/remote-faster-whisper.git
+    if component_managed localwhisper; then
+        printf "[SKIP] LOCALWHISPER is managed by ddistro_component.\n"
+    else
+        preserve_component "LOCALWHISPER" /home/dwemer/remote-faster-whisper "" \
+            https://github.com/Dwemer-Dynamics/remote-faster-whisper.git https://github.com/abeiro/remote-faster-whisper.git
+    fi
 
-    if [ ! -e /home/dwemer/piper ] && [ ! -L /home/dwemer/piper ]; then
+    if component_managed pipertts; then
+        printf "[SKIP] PIPER TTS is managed by ddistro_component.\n"
+    elif [ ! -e /home/dwemer/piper ] && [ ! -L /home/dwemer/piper ]; then
         preserve_fresh_clone "PIPER TTS" /home/dwemer/piper https://github.com/Dwemer-Dynamics/Piper-TTS-CHIM.git dwemer:dwemer 755 main
     else
         preserve_component "PIPER TTS" /home/dwemer/piper "" https://github.com/Dwemer-Dynamics/Piper-TTS-CHIM.git
@@ -632,7 +642,9 @@ run_preserved_updates() {
     preserve_legacy_tts_port /home/dwemer/chatterbox /home/dwemer/chatterbox/venv
     preserve_legacy_tts_port /home/dwemer/pocket-tts /home/dwemer/pocket-tts/venv
 
-    if [ ! -e /home/dwemer/chatterbox ] && [ ! -L /home/dwemer/chatterbox ]; then
+    if component_managed chatterbox; then
+        printf "[SKIP] CHATTERBOX is managed by ddistro_component.\n"
+    elif [ ! -e /home/dwemer/chatterbox ] && [ ! -L /home/dwemer/chatterbox ]; then
         preserve_fresh_clone "CHATTERBOX" /home/dwemer/chatterbox https://github.com/Dwemer-Dynamics/chatterbox dwemer:dwemer 755
     else
         preserve_component "CHATTERBOX" /home/dwemer/chatterbox "" https://github.com/Dwemer-Dynamics/chatterbox
@@ -643,7 +655,9 @@ run_preserved_updates() {
             https://github.com/Dwemer-Dynamics/audio.cpp.git https://github.com/abeiro/audio.cpp.git
     fi
 
-    if [ ! -e /home/dwemer/pocket-tts ] && [ ! -L /home/dwemer/pocket-tts ]; then
+    if component_managed pockettts; then
+        printf "[SKIP] pocket-tts is managed by ddistro_component.\n"
+    elif [ ! -e /home/dwemer/pocket-tts ] && [ ! -L /home/dwemer/pocket-tts ]; then
         preserve_fresh_clone "pocket-tts" /home/dwemer/pocket-tts https://github.com/Dwemer-Dynamics/pocket-tts dwemer:dwemer 755
     else
         preserve_component "pocket-tts" /home/dwemer/pocket-tts "" https://github.com/Dwemer-Dynamics/pocket-tts
@@ -653,7 +667,9 @@ run_preserved_updates() {
     # repeats setup the install already did: folders, chmod -R of voices, models and config.json, and
     # the web link. Skipping it keeps those as they are. A missing venv, or an update that changes the
     # installer, is left for DwemerDistro Installed Components.
-    if [ ! -d /home/dwemer/omnivoice-tts ]; then
+    if component_managed omnivoice; then
+        printf "[SKIP] OmniVoice TTS is managed by ddistro_component.\n"
+    elif [ ! -d /home/dwemer/omnivoice-tts ]; then
         printf "[SKIP] OmniVoice TTS not installed; install it from DwemerDistro Installed Components.\n"
     elif [ ! -d /home/dwemer/omnivoice-tts/venv ]; then
         mark_component_preserved "OmniVoice TTS" "its setup is incomplete; finish it from DwemerDistro Installed Components"
@@ -766,38 +782,42 @@ else
 fi
 
 # MiniMe update
-cd /home/dwemer/minime-t5
-BRANCH=$(git branch --show-current)
-print_header "UPDATING MINI-ME & TXT2VEC" "$BRANCH"
-
-MINIME_UPDATE_OK=1
-if ! ensure_managed_remote \
-    /home/dwemer/minime-t5 \
-    https://github.com/Dwemer-Dynamics/minime-t5.git \
-    https://github.com/abeiro/minime-t5.git; then
-    MINIME_UPDATE_OK=0
-fi
-if [ "$MINIME_UPDATE_OK" -eq 1 ]; then
-    printf ">> Resetting repository...\n"
-    git reset --hard HEAD
-    printf ">> Pulling latest changes...\n"
-    git pull --ff-only || MINIME_UPDATE_OK=0
-fi
-if [ "$MINIME_UPDATE_OK" -eq 1 ] && [ -x /home/dwemer/python-minime/bin/pip ]; then
-    printf ">> Updating Python dependencies...\n"
-    /home/dwemer/python-minime/bin/python -m pip install --no-cache-dir -r requirements.txt
-elif [ "$MINIME_UPDATE_OK" -eq 1 ]; then
-    print_warning "MiniMe virtual environment not found at /home/dwemer/python-minime; run the MiniMe component installer to install dependencies."
-fi
-
-# Set permissions for minime-t5
-run_privileged chown -R dwemer:dwemer /home/dwemer/minime-t5
-run_privileged chmod -R 755 /home/dwemer/minime-t5
-if [ "$MINIME_UPDATE_OK" -eq 1 ]; then
-    printf "${GREEN}[SUCCESS] MiniMe & TXT2VEC updated successfully${NC}\n"
+if component_managed minime; then
+    printf "[SKIP] MINI-ME & TXT2VEC is managed by ddistro_component.\n"
 else
-    mark_component_failed
-    print_warning "MiniMe & TXT2VEC update failed."
+    cd /home/dwemer/minime-t5
+    BRANCH=$(git branch --show-current)
+    print_header "UPDATING MINI-ME & TXT2VEC" "$BRANCH"
+
+    MINIME_UPDATE_OK=1
+    if ! ensure_managed_remote \
+        /home/dwemer/minime-t5 \
+        https://github.com/Dwemer-Dynamics/minime-t5.git \
+        https://github.com/abeiro/minime-t5.git; then
+        MINIME_UPDATE_OK=0
+    fi
+    if [ "$MINIME_UPDATE_OK" -eq 1 ]; then
+        printf ">> Resetting repository...\n"
+        git reset --hard HEAD
+        printf ">> Pulling latest changes...\n"
+        git pull --ff-only || MINIME_UPDATE_OK=0
+    fi
+    if [ "$MINIME_UPDATE_OK" -eq 1 ] && [ -x /home/dwemer/python-minime/bin/pip ]; then
+        printf ">> Updating Python dependencies...\n"
+        /home/dwemer/python-minime/bin/python -m pip install --no-cache-dir -r requirements.txt
+    elif [ "$MINIME_UPDATE_OK" -eq 1 ]; then
+        print_warning "MiniMe virtual environment not found at /home/dwemer/python-minime; run the MiniMe component installer to install dependencies."
+    fi
+
+    # Set permissions for minime-t5
+    run_privileged chown -R dwemer:dwemer /home/dwemer/minime-t5
+    run_privileged chmod -R 755 /home/dwemer/minime-t5
+    if [ "$MINIME_UPDATE_OK" -eq 1 ]; then
+        printf "${GREEN}[SUCCESS] MiniMe & TXT2VEC updated successfully${NC}\n"
+    else
+        mark_component_failed
+        print_warning "MiniMe & TXT2VEC update failed."
+    fi
 fi
 
 # MeloTTS update
@@ -830,71 +850,79 @@ else
 fi
 
 # LocalWhisper update
-cd /home/dwemer/remote-faster-whisper
-BRANCH=$(git branch --show-current)
-print_header "UPDATING LOCALWHISPER" "$BRANCH"
-
-WHISPER_UPDATE_OK=1
-if ! ensure_managed_remote \
-    /home/dwemer/remote-faster-whisper \
-    https://github.com/Dwemer-Dynamics/remote-faster-whisper.git \
-    https://github.com/abeiro/remote-faster-whisper.git; then
-    WHISPER_UPDATE_OK=0
-fi
-if [ "$WHISPER_UPDATE_OK" -eq 1 ]; then
-    printf ">> Resetting repository...\n"
-    git reset --hard HEAD
-    printf ">> Pulling latest changes...\n"
-    git pull --ff-only || WHISPER_UPDATE_OK=0
-fi
-
-# Set permissions for LocalWhisper
-run_privileged chown -R dwemer:dwemer /home/dwemer/remote-faster-whisper
-run_privileged chmod -R 755 /home/dwemer/remote-faster-whisper
-if [ "$WHISPER_UPDATE_OK" -eq 1 ]; then
-    printf "${GREEN}[SUCCESS] LocalWhisper updated successfully${NC}\n"
+if component_managed localwhisper; then
+    printf "[SKIP] LOCALWHISPER is managed by ddistro_component.\n"
 else
-    mark_component_failed
-    print_warning "LocalWhisper update failed."
+    cd /home/dwemer/remote-faster-whisper
+    BRANCH=$(git branch --show-current)
+    print_header "UPDATING LOCALWHISPER" "$BRANCH"
+
+    WHISPER_UPDATE_OK=1
+    if ! ensure_managed_remote \
+        /home/dwemer/remote-faster-whisper \
+        https://github.com/Dwemer-Dynamics/remote-faster-whisper.git \
+        https://github.com/abeiro/remote-faster-whisper.git; then
+        WHISPER_UPDATE_OK=0
+    fi
+    if [ "$WHISPER_UPDATE_OK" -eq 1 ]; then
+        printf ">> Resetting repository...\n"
+        git reset --hard HEAD
+        printf ">> Pulling latest changes...\n"
+        git pull --ff-only || WHISPER_UPDATE_OK=0
+    fi
+
+    # Set permissions for LocalWhisper
+    run_privileged chown -R dwemer:dwemer /home/dwemer/remote-faster-whisper
+    run_privileged chmod -R 755 /home/dwemer/remote-faster-whisper
+    if [ "$WHISPER_UPDATE_OK" -eq 1 ]; then
+        printf "${GREEN}[SUCCESS] LocalWhisper updated successfully${NC}\n"
+    else
+        mark_component_failed
+        print_warning "LocalWhisper update failed."
+    fi
 fi
 
 # Piper TTS update/setup
-# Check if piper directory exists and has README.md
-if [ ! -d "/home/dwemer/piper" ] || [ ! -f "/home/dwemer/piper/README.md" ]; then
-    print_header "SETTING UP PIPER TTS"
-    print_warning "Piper TTS not found or incomplete. Cloning repository..."
-    
-    # Create directory if it doesn't exist
-    if [ ! -d "/home/dwemer/piper" ]; then
-        mkdir -p /home/dwemer/piper
-    fi
-    
-    cd /home/dwemer
-    # Remove directory if it exists but doesn't have README.md (incomplete clone)
-    if [ -d "piper" ] && [ ! -f "piper/README.md" ]; then
-        rm -rf piper
-    fi
-    
-    printf ">> Cloning Piper TTS repository...\n"
-    git clone -b main https://github.com/Dwemer-Dynamics/Piper-TTS-CHIM.git piper
-    
-    cd /home/dwemer/piper
+if component_managed pipertts; then
+    printf "[SKIP] PIPER TTS is managed by ddistro_component.\n"
 else
-    # Directory exists with README.md, so update it
-    cd /home/dwemer/piper
-    BRANCH=$(git branch --show-current)
-    print_header "UPDATING PIPER TTS" "$BRANCH"
+    # Check if piper directory exists and has README.md
+    if [ ! -d "/home/dwemer/piper" ] || [ ! -f "/home/dwemer/piper/README.md" ]; then
+        print_header "SETTING UP PIPER TTS"
+        print_warning "Piper TTS not found or incomplete. Cloning repository..."
     
-    printf ">> Resetting repository...\n"
-    git reset --hard HEAD --quiet
-    printf ">> Pulling latest changes...\n"
-    git pull
-fi
+        # Create directory if it doesn't exist
+        if [ ! -d "/home/dwemer/piper" ]; then
+            mkdir -p /home/dwemer/piper
+        fi
+    
+        cd /home/dwemer
+        # Remove directory if it exists but doesn't have README.md (incomplete clone)
+        if [ -d "piper" ] && [ ! -f "piper/README.md" ]; then
+            rm -rf piper
+        fi
+    
+        printf ">> Cloning Piper TTS repository...\n"
+        git clone -b main https://github.com/Dwemer-Dynamics/Piper-TTS-CHIM.git piper
+    
+        cd /home/dwemer/piper
+    else
+        # Directory exists with README.md, so update it
+        cd /home/dwemer/piper
+        BRANCH=$(git branch --show-current)
+        print_header "UPDATING PIPER TTS" "$BRANCH"
+    
+        printf ">> Resetting repository...\n"
+        git reset --hard HEAD --quiet
+        printf ">> Pulling latest changes...\n"
+        git pull
+    fi
 
-# Set permissions for Piper TTS
-run_privileged chown -R dwemer:dwemer /home/dwemer/piper
-run_privileged chmod -R 755 /home/dwemer/piper
-printf "${GREEN}[SUCCESS] Piper TTS updated successfully${NC}\n"
+    # Set permissions for Piper TTS
+    run_privileged chown -R dwemer:dwemer /home/dwemer/piper
+    run_privileged chmod -R 755 /home/dwemer/piper
+    printf "${GREEN}[SUCCESS] Piper TTS updated successfully${NC}\n"
+fi
 
 # XTTS is optional; do not touch leftover files without an installed repository.
 if component_managed xtts; then
@@ -1005,33 +1033,37 @@ preserve_legacy_tts_port /home/dwemer/chatterbox /home/dwemer/chatterbox/venv
 preserve_legacy_tts_port /home/dwemer/pocket-tts /home/dwemer/pocket-tts/venv
 
 # Chatterbox update/install
-if [ ! -d /home/dwemer/chatterbox ];then
-    cd /home/dwemer/
-    git clone https://github.com/Dwemer-Dynamics/chatterbox
+if component_managed chatterbox; then
+    printf "[SKIP] CHATTERBOX is managed by ddistro_component.\n"
+else
+    if [ ! -d /home/dwemer/chatterbox ];then
+        cd /home/dwemer/
+        git clone https://github.com/Dwemer-Dynamics/chatterbox
+    fi
+    cd /home/dwemer/chatterbox
+    BRANCH=$(git branch --show-current)
+    print_header "UPDATING CHATTERBOX" "$BRANCH"
+
+    # Check current remote URL
+    CURRENT_REMOTE=$(git config --get remote.origin.url)
+    TARGET_REMOTE="https://github.com/Dwemer-Dynamics/chatterbox"
+
+    # Set the correct remote if needed
+    if [ "$CURRENT_REMOTE" != "$TARGET_REMOTE" ]; then
+        print_warning "Setting remote to $TARGET_REMOTE"
+        git remote set-url origin $TARGET_REMOTE
+    fi
+
+    printf ">> Resetting repository...\n"
+    git reset --hard HEAD
+    printf ">> Pulling latest changes...\n"
+    git pull
+
+    # Set permissions for CHATTERBOX
+    run_privileged chown -R dwemer:dwemer /home/dwemer/chatterbox
+    run_privileged chmod -R 755 /home/dwemer/chatterbox
+    printf "${GREEN}[SUCCESS] Chatterbox updated successfully${NC}\n"
 fi
-cd /home/dwemer/chatterbox
-BRANCH=$(git branch --show-current)
-print_header "UPDATING CHATTERBOX" "$BRANCH"
-
-# Check current remote URL
-CURRENT_REMOTE=$(git config --get remote.origin.url)
-TARGET_REMOTE="https://github.com/Dwemer-Dynamics/chatterbox"
-
-# Set the correct remote if needed
-if [ "$CURRENT_REMOTE" != "$TARGET_REMOTE" ]; then
-    print_warning "Setting remote to $TARGET_REMOTE"
-    git remote set-url origin $TARGET_REMOTE
-fi
-
-printf ">> Resetting repository...\n"
-git reset --hard HEAD
-printf ">> Pulling latest changes...\n"
-git pull
-
-# Set permissions for CHATTERBOX
-run_privileged chown -R dwemer:dwemer /home/dwemer/chatterbox
-run_privileged chmod -R 755 /home/dwemer/chatterbox
-printf "${GREEN}[SUCCESS] Chatterbox updated successfully${NC}\n"
 
 # audio.cpp update. This only updates an existing install; CUDA/model setup is handled by install_audiocpp_pockettts.
 if [ -d /home/dwemer/audio.cpp/.git ]; then
@@ -1064,36 +1096,42 @@ if [ -d /home/dwemer/audio.cpp/.git ]; then
 fi
 
 # PocketTTS update
-if [ ! -d /home/dwemer/pocket-tts ];then
-    cd /home/dwemer/
-    git clone https://github.com/Dwemer-Dynamics/pocket-tts
+if component_managed pockettts; then
+    printf "[SKIP] pocket-tts is managed by ddistro_component.\n"
+else
+    if [ ! -d /home/dwemer/pocket-tts ];then
+        cd /home/dwemer/
+        git clone https://github.com/Dwemer-Dynamics/pocket-tts
+    fi
+    cd /home/dwemer/pocket-tts
+    BRANCH=$(git branch --show-current)
+    print_header "UPDATING pocket-tts" "$BRANCH"
+
+    # Check current remote URL
+    CURRENT_REMOTE=$(git config --get remote.origin.url)
+    TARGET_REMOTE="https://github.com/Dwemer-Dynamics/pocket-tts"
+
+    # Set the correct remote if needed
+    if [ "$CURRENT_REMOTE" != "$TARGET_REMOTE" ]; then
+        print_warning "Setting remote to $TARGET_REMOTE"
+        git remote set-url origin $TARGET_REMOTE
+    fi
+
+    printf ">> Resetting repository...\n"
+    git reset --hard HEAD
+    printf ">> Pulling latest changes...\n"
+    git pull
+
+    # Set permissions for PocketTTS
+    run_privileged chown -R dwemer:dwemer /home/dwemer/pocket-tts
+    run_privileged chmod -R 755 /home/dwemer/pocket-tts
+    printf "${GREEN}[SUCCESS] PocketTTS updated successfully${NC}\n"
 fi
-cd /home/dwemer/pocket-tts
-BRANCH=$(git branch --show-current)
-print_header "UPDATING pocket-tts" "$BRANCH"
-
-# Check current remote URL
-CURRENT_REMOTE=$(git config --get remote.origin.url)
-TARGET_REMOTE="https://github.com/Dwemer-Dynamics/pocket-tts"
-
-# Set the correct remote if needed
-if [ "$CURRENT_REMOTE" != "$TARGET_REMOTE" ]; then
-    print_warning "Setting remote to $TARGET_REMOTE"
-    git remote set-url origin $TARGET_REMOTE
-fi
-
-printf ">> Resetting repository...\n"
-git reset --hard HEAD
-printf ">> Pulling latest changes...\n"
-git pull
-
-# Set permissions for PocketTTS
-run_privileged chown -R dwemer:dwemer /home/dwemer/pocket-tts
-run_privileged chmod -R 755 /home/dwemer/pocket-tts
-printf "${GREEN}[SUCCESS] PocketTTS updated successfully${NC}\n"
 
 # OmniVoice TTS update. Install remains an explicit launcher component action.
-if [ -d /home/dwemer/omnivoice-tts ]; then
+if component_managed omnivoice; then
+    printf "[SKIP] OmniVoice TTS is managed by ddistro_component.\n"
+elif [ -d /home/dwemer/omnivoice-tts ]; then
     cd /home/dwemer/omnivoice-tts
     BRANCH=$(git branch --show-current)
     print_header "UPDATING OmniVoice TTS" "$BRANCH"
