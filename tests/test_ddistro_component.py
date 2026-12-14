@@ -70,10 +70,13 @@ class ManifestTests(unittest.TestCase):
         self.check(lambda m: m.update(port_file=".port"))
         self.check(lambda m: m.update(port_file="../.port", legacy_port=8020))
         self.check(lambda m: m.update(legacy_port=8020))
+        self.check(lambda m: m.update(web_link={"name": "../www", "target": "web"}))
+        self.check(lambda m: m.update(web_link={"name": "Panel", "target": "/etc"}))
 
     def test_package_and_port_file(self):
         manifest = copy.deepcopy(MANIFEST)
-        manifest.update(package=True, port_file=".dwemerdistro-port", legacy_port=8020)
+        manifest.update(package=True, port_file=".dwemerdistro-port", legacy_port=8020,
+                        web_link={"name": "OmniVoice", "target": "web"})
         self.assertTrue(mod.validate_manifest(manifest, "parakeet")["package"])
 
     def test_mode_with_links_only(self):

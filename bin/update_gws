@@ -655,7 +655,9 @@ run_preserved_updates() {
             https://github.com/Dwemer-Dynamics/audio.cpp.git https://github.com/abeiro/audio.cpp.git
     fi
 
-    if [ ! -e /home/dwemer/pocket-tts ] && [ ! -L /home/dwemer/pocket-tts ]; then
+    if component_managed pockettts; then
+        printf "[SKIP] pocket-tts is managed by ddistro_component.\n"
+    elif [ ! -e /home/dwemer/pocket-tts ] && [ ! -L /home/dwemer/pocket-tts ]; then
         preserve_fresh_clone "pocket-tts" /home/dwemer/pocket-tts https://github.com/Dwemer-Dynamics/pocket-tts dwemer:dwemer 755
     else
         preserve_component "pocket-tts" /home/dwemer/pocket-tts "" https://github.com/Dwemer-Dynamics/pocket-tts
@@ -665,7 +667,9 @@ run_preserved_updates() {
     # repeats setup the install already did: folders, chmod -R of voices, models and config.json, and
     # the web link. Skipping it keeps those as they are. A missing venv, or an update that changes the
     # installer, is left for DwemerDistro Installed Components.
-    if [ ! -d /home/dwemer/omnivoice-tts ]; then
+    if component_managed omnivoice; then
+        printf "[SKIP] OmniVoice TTS is managed by ddistro_component.\n"
+    elif [ ! -d /home/dwemer/omnivoice-tts ]; then
         printf "[SKIP] OmniVoice TTS not installed; install it from DwemerDistro Installed Components.\n"
     elif [ ! -d /home/dwemer/omnivoice-tts/venv ]; then
         mark_component_preserved "OmniVoice TTS" "its setup is incomplete; finish it from DwemerDistro Installed Components"
@@ -1092,36 +1096,42 @@ if [ -d /home/dwemer/audio.cpp/.git ]; then
 fi
 
 # PocketTTS update
-if [ ! -d /home/dwemer/pocket-tts ];then
-    cd /home/dwemer/
-    git clone https://github.com/Dwemer-Dynamics/pocket-tts
+if component_managed pockettts; then
+    printf "[SKIP] pocket-tts is managed by ddistro_component.\n"
+else
+    if [ ! -d /home/dwemer/pocket-tts ];then
+        cd /home/dwemer/
+        git clone https://github.com/Dwemer-Dynamics/pocket-tts
+    fi
+    cd /home/dwemer/pocket-tts
+    BRANCH=$(git branch --show-current)
+    print_header "UPDATING pocket-tts" "$BRANCH"
+
+    # Check current remote URL
+    CURRENT_REMOTE=$(git config --get remote.origin.url)
+    TARGET_REMOTE="https://github.com/Dwemer-Dynamics/pocket-tts"
+
+    # Set the correct remote if needed
+    if [ "$CURRENT_REMOTE" != "$TARGET_REMOTE" ]; then
+        print_warning "Setting remote to $TARGET_REMOTE"
+        git remote set-url origin $TARGET_REMOTE
+    fi
+
+    printf ">> Resetting repository...\n"
+    git reset --hard HEAD
+    printf ">> Pulling latest changes...\n"
+    git pull
+
+    # Set permissions for PocketTTS
+    run_privileged chown -R dwemer:dwemer /home/dwemer/pocket-tts
+    run_privileged chmod -R 755 /home/dwemer/pocket-tts
+    printf "${GREEN}[SUCCESS] PocketTTS updated successfully${NC}\n"
 fi
-cd /home/dwemer/pocket-tts
-BRANCH=$(git branch --show-current)
-print_header "UPDATING pocket-tts" "$BRANCH"
-
-# Check current remote URL
-CURRENT_REMOTE=$(git config --get remote.origin.url)
-TARGET_REMOTE="https://github.com/Dwemer-Dynamics/pocket-tts"
-
-# Set the correct remote if needed
-if [ "$CURRENT_REMOTE" != "$TARGET_REMOTE" ]; then
-    print_warning "Setting remote to $TARGET_REMOTE"
-    git remote set-url origin $TARGET_REMOTE
-fi
-
-printf ">> Resetting repository...\n"
-git reset --hard HEAD
-printf ">> Pulling latest changes...\n"
-git pull
-
-# Set permissions for PocketTTS
-run_privileged chown -R dwemer:dwemer /home/dwemer/pocket-tts
-run_privileged chmod -R 755 /home/dwemer/pocket-tts
-printf "${GREEN}[SUCCESS] PocketTTS updated successfully${NC}\n"
 
 # OmniVoice TTS update. Install remains an explicit launcher component action.
-if [ -d /home/dwemer/omnivoice-tts ]; then
+if component_managed omnivoice; then
+    printf "[SKIP] OmniVoice TTS is managed by ddistro_component.\n"
+elif [ -d /home/dwemer/omnivoice-tts ]; then
     cd /home/dwemer/omnivoice-tts
     BRANCH=$(git branch --show-current)
     print_header "UPDATING OmniVoice TTS" "$BRANCH"

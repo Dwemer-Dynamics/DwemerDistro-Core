@@ -36,6 +36,18 @@
       "commit": "6ab175d23b08cbd1a232a29ae67d9ea4083ac63f",
       "root": "/home/dwemer/piper",
       "manifest_sha256": "4eade3c4947e49c24537db388032eb3df7a8715b5766f437d5b37158fc5f14e5"
+    },
+    "pockettts": {
+      "repo": "https://github.com/Dwemer-Dynamics/pocket-tts",
+      "commit": "f80179834580910b61a2c2a7aaa201f1637d8b38",
+      "root": "/home/dwemer/pocket-tts",
+      "manifest_sha256": "468bf054b73c3d48554f531ea4c337b65b6490f66b108e92711987330cafc251"
+    },
+    "omnivoice": {
+      "repo": "https://github.com/Dwemer-Dynamics/omnivoice-tts",
+      "commit": "4317f50cd6656f037c7a61569b21a99d2867163d",
+      "root": "/home/dwemer/omnivoice-tts",
+      "manifest_sha256": "eb9412537cbdf9c96f280a0653b6fdc7170de0d33f564c6543712851f75a21e9"
     }
   }
 }
