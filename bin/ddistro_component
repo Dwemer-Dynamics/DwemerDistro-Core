@@ -680,7 +680,8 @@ def status(component_id=None):
             continue
         receipt = read_receipt(cid)
         if receipt is None:
-            state = "unmanaged" if os.path.exists(entry["root"]) else "absent"
+            # A folder left holding only kept data (after uninstall) is not an installation.
+            state = "unmanaged" if os.path.isdir(os.path.join(entry["root"], ".git")) else "absent"
         else:
             state = receipt["state"]
             if state == "installing" and not install_running():

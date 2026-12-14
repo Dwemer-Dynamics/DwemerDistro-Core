@@ -87,7 +87,10 @@ safe_cleanup() {
     rm -rf "$DWEMER_HOME/.cache/pip" /root/.cache/pip
     # Component venvs hardlink files from dwemer's uv cache, so deleting it frees little and makes the
     # next install download everything again; prune only what no longer belongs to a cached package.
-    if uv_bin="$(/usr/local/bin/ddistro_uv --installed-only 2>/dev/null)"; then
+    # With no managed component installed, nothing uses the cache, so clearing it frees the space.
+    if ! compgen -G "/var/lib/dwemerdistro/components/*.json" >/dev/null; then
+        rm -rf "$DWEMER_HOME/.cache/uv"
+    elif uv_bin="$(/usr/local/bin/ddistro_uv --installed-only 2>/dev/null)"; then
         runuser -u dwemer -- env HOME="$DWEMER_HOME" UV_CACHE_DIR="$DWEMER_HOME/.cache/uv" \
             "$uv_bin" cache prune --quiet || true
     else
