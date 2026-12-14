@@ -496,6 +496,11 @@ preserve_fast_forward() {
     return 0
 }
 
+# Components installed by ddistro_component sit at a pinned commit and are updated only through it.
+component_managed() {
+    [ -x /usr/local/bin/ddistro_component ] && /usr/local/bin/ddistro_component managed "$1" >/dev/null 2>&1
+}
+
 # Update one installed component: preserve_component LABEL REPO "INSTALLER PATHS" ORIGIN [LEGACY...].
 preserve_component() {
     local label="$1" result=0
@@ -607,14 +612,18 @@ run_preserved_updates() {
         preserve_component "PIPER TTS" /home/dwemer/piper "" https://github.com/Dwemer-Dynamics/Piper-TTS-CHIM.git
     fi
 
-    if [ -d /home/dwemer/xtts-api-server/.git ]; then
+    if component_managed xtts; then
+        printf "[SKIP] CHIM XTTS is managed by ddistro_component.\n"
+    elif [ -d /home/dwemer/xtts-api-server/.git ]; then
         preserve_component "CHIM XTTS" /home/dwemer/xtts-api-server "" \
             https://github.com/Dwemer-Dynamics/xtts-api-server.git https://github.com/abeiro/xtts-api-server.git
     else
         printf "[SKIP] CHIM XTTS repository not installed; skipping update.\n"
     fi
 
-    if [ ! -e /home/dwemer/parakeet-api-server ] && [ ! -L /home/dwemer/parakeet-api-server ]; then
+    if component_managed parakeet; then
+        printf "[SKIP] PARAKEET is managed by ddistro_component.\n"
+    elif [ ! -e /home/dwemer/parakeet-api-server ] && [ ! -L /home/dwemer/parakeet-api-server ]; then
         preserve_fresh_clone "PARAKEET" /home/dwemer/parakeet-api-server https://github.com/Dwemer-Dynamics/parakeet-api-server dwemer:dwemer 755
     else
         preserve_component "PARAKEET" /home/dwemer/parakeet-api-server "" https://github.com/Dwemer-Dynamics/parakeet-api-server
@@ -888,7 +897,9 @@ run_privileged chmod -R 755 /home/dwemer/piper
 printf "${GREEN}[SUCCESS] Piper TTS updated successfully${NC}\n"
 
 # XTTS is optional; do not touch leftover files without an installed repository.
-if [ ! -d /home/dwemer/xtts-api-server/.git ]; then
+if component_managed xtts; then
+    printf "[SKIP] CHIM XTTS is managed by ddistro_component.\n"
+elif [ ! -d /home/dwemer/xtts-api-server/.git ]; then
     printf "[SKIP] CHIM XTTS repository not installed; skipping update.\n"
 elif ! cd /home/dwemer/xtts-api-server; then
     mark_component_failed
@@ -958,33 +969,37 @@ else
 fi
 
 # Parakeet update
-if [ ! -d /home/dwemer/parakeet-api-server ];then
-    cd /home/dwemer/
-    git clone https://github.com/Dwemer-Dynamics/parakeet-api-server
+if component_managed parakeet; then
+    printf "[SKIP] PARAKEET is managed by ddistro_component.\n"
+else
+    if [ ! -d /home/dwemer/parakeet-api-server ];then
+        cd /home/dwemer/
+        git clone https://github.com/Dwemer-Dynamics/parakeet-api-server
+    fi
+    cd /home/dwemer/parakeet-api-server
+    BRANCH=$(git branch --show-current)
+    print_header "UPDATING PARAKEET" "$BRANCH"
+
+    # Check current remote URL
+    CURRENT_REMOTE=$(git config --get remote.origin.url)
+    TARGET_REMOTE="https://github.com/Dwemer-Dynamics/parakeet-api-server"
+
+    # Set the correct remote if needed
+    if [ "$CURRENT_REMOTE" != "$TARGET_REMOTE" ]; then
+        print_warning "Setting remote to $TARGET_REMOTE"
+        git remote set-url origin $TARGET_REMOTE
+    fi
+
+    printf ">> Resetting repository...\n"
+    git reset --hard HEAD
+    printf ">> Pulling latest changes...\n"
+    git pull
+
+    # Set permissions for Parakeet
+    run_privileged chown -R dwemer:dwemer /home/dwemer/parakeet-api-server
+    run_privileged chmod -R 755 /home/dwemer/parakeet-api-server
+    printf "${GREEN}[SUCCESS] Parakeet updated successfully${NC}\n"
 fi
-cd /home/dwemer/parakeet-api-server
-BRANCH=$(git branch --show-current)
-print_header "UPDATING PARAKEET" "$BRANCH"
-
-# Check current remote URL
-CURRENT_REMOTE=$(git config --get remote.origin.url)
-TARGET_REMOTE="https://github.com/Dwemer-Dynamics/parakeet-api-server"
-
-# Set the correct remote if needed
-if [ "$CURRENT_REMOTE" != "$TARGET_REMOTE" ]; then
-    print_warning "Setting remote to $TARGET_REMOTE"
-    git remote set-url origin $TARGET_REMOTE
-fi
-
-printf ">> Resetting repository...\n"
-git reset --hard HEAD
-printf ">> Pulling latest changes...\n"
-git pull
-
-# Set permissions for Parakeet
-run_privileged chown -R dwemer:dwemer /home/dwemer/parakeet-api-server
-run_privileged chmod -R 755 /home/dwemer/parakeet-api-server
-printf "${GREEN}[SUCCESS] Parakeet updated successfully${NC}\n"
 
 preserve_legacy_tts_port /home/dwemer/chatterbox /home/dwemer/chatterbox/venv
 preserve_legacy_tts_port /home/dwemer/pocket-tts /home/dwemer/pocket-tts/venv

@@ -1,0 +1,770 @@
+#!/usr/bin/env python3
+"""Install, update, repair and uninstall DwemerDistro components from pinned, locked manifests.
+
+  ddistro_component install|update|repair <id> [--mode MODE]   (root)
+  ddistro_component uninstall <id> [--remove-data]             (root)
+  ddistro_component status [<id>]                              (any user; JSON)
+  ddistro_component supports <id> | managed <id>               (any user; exit status)
+
+Sources: /usr/local/lib/dwemerdistro/component-sources.json, root-owned, pins each supported
+component to a repository commit and the SHA-256 of its ddistro-component.json manifest.
+The manifest declares the Python version, one hashed uv lock file per PyTorch channel (cu130,
+cu128, cu118, cpu), apt packages, checksum-verified models, run modes (each links an existing
+start script as start.sh), a smoke test and the data folders that uninstall keeps.
+
+Root runs apt and owns the receipts in /var/lib/dwemerdistro/components; git, uv, downloads,
+the post-install step and the smoke test run as dwemer. A new venv is built beside the current
+one and replaces it only after the smoke test passes, so a failed install or update leaves the
+previous install working. Nothing asks for input; the launcher passes the mode.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import posixpath
+import pwd
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+
+SOURCES_PATH = "/usr/local/lib/dwemerdistro/component-sources.json"
+RECEIPT_DIR = "/var/lib/dwemerdistro/components"
+LOCK_PATH = "/run/lock/dwemerdistro-components.lock"
+CUDA_SELECTION = "/var/lib/dwemerdistro/cuda-selection.env"
+UV_HELPER = "/usr/local/bin/ddistro_uv"
+USER = "dwemer"
+HOME = "/home/dwemer"
+MANIFEST_NAME = "ddistro-component.json"
+MAX_JSON_BYTES = 65536
+
+ID = re.compile(r"^[a-z][a-z0-9_]{1,31}\Z")
+COMMIT = re.compile(r"^[0-9a-f]{40}\Z")
+SHA256 = re.compile(r"^[0-9a-f]{64}\Z")
+REPO = re.compile(r"^https://github\.com/Dwemer-Dynamics/[A-Za-z0-9._-]+\Z")
+ROOT = re.compile(r"^/home/dwemer/(?!\.{1,2}\Z)[A-Za-z0-9._-]+\Z")
+REL_PATH = re.compile(r"^(?!/)(?!.*(?:^|/)\.\.?(?:/|$))[A-Za-z0-9._/-]{1,200}\Z")
+APT_NAME = re.compile(r"^[a-z0-9][a-z0-9+.-]{1,62}\Z")
+PYTHON = re.compile(r"^3\.(?:1[0-3])\Z")
+MODE = re.compile(r"^[a-z][a-z0-9_]{0,15}\Z")
+CHANNELS = ("cu130", "cu128", "cu118", "cpu")
+# Minimum NVIDIA driver for each PyTorch CUDA wheel channel.
+CHANNEL_DRIVERS = {"cu130": (580, 65), "cu128": (570, 26), "cu118": (520, 61)}
+STATES = ("installing", "ready", "failed")
+
+
+class ComponentError(Exception):
+    pass
+
+
+def fail(message):
+    raise ComponentError(message)
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def log(message):
+    print(f"[ddistro_component] {message}", flush=True)
+
+
+# ---------------------------------------------------------------- trusted input
+
+
+def read_trusted_json(path):
+    """Read a root-owned JSON file that only root can write, without following links."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        fail(f"{path} cannot be read safely: {error.strerror}")
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if info.st_uid != 0 or info.st_mode & 0o022 or not os.path.isfile(path):
+            fail(f"{path} must be a regular file owned by root and writable only by root.")
+        raw = handle.read(MAX_JSON_BYTES + 1)
+    if len(raw) > MAX_JSON_BYTES:
+        fail(f"{path} is larger than {MAX_JSON_BYTES} bytes.")
+    return parse_json(raw, path)
+
+
+def parse_json(raw, label):
+    def reject_duplicates(pairs):
+        keys = [key for key, _ in pairs]
+        if len(keys) != len(set(keys)):
+            fail(f"{label} repeats a key.")
+        return dict(pairs)
+    try:
+        return json.loads(raw, object_pairs_hook=reject_duplicates)
+    except (ValueError, UnicodeDecodeError) as error:
+        fail(f"{label} is not valid JSON: {error}")
+
+
+def require_keys(value, label, required, optional=()):
+    if not isinstance(value, dict):
+        fail(f"{label} must be an object.")
+    unknown = set(value) - set(required) - set(optional)
+    missing = set(required) - set(value)
+    if unknown:
+        fail(f"{label} has unknown keys: {', '.join(sorted(unknown))}.")
+    if missing:
+        fail(f"{label} is missing: {', '.join(sorted(missing))}.")
+
+
+def rel_path(value, label):
+    if not isinstance(value, str) or not REL_PATH.match(value):
+        fail(f"{label} must be a relative path inside the component folder.")
+    return value
+
+
+def validate_sources(data):
+    require_keys(data, "Component sources", ("schema_version", "components"))
+    if data["schema_version"] != 1 or not isinstance(data["components"], dict) or len(data["components"]) > 48:
+        fail("Component sources must be schema_version 1 with at most 48 components.")
+    for component_id, entry in data["components"].items():
+        label = f"Component source {component_id}"
+        if not ID.match(component_id):
+            fail(f"{label} has an invalid id.")
+        require_keys(entry, label, ("repo", "commit", "root", "manifest_sha256"))
+        if not REPO.match(entry["repo"]) or not COMMIT.match(entry["commit"]):
+            fail(f"{label} needs a Dwemer-Dynamics GitHub repo and a full commit.")
+        if not ROOT.match(entry["root"]) or not SHA256.match(entry["manifest_sha256"]):
+            fail(f"{label} needs a /home/dwemer/<folder> root and a manifest SHA-256.")
+    return data["components"]
+
+
+def validate_manifest(manifest, component_id):
+    """Check a component manifest against the schema; returns it unchanged."""
+    require_keys(manifest, "Manifest",
+                 ("schema_version", "id", "python", "venv", "variants", "modes", "default_mode", "smoke"),
+                 ("name", "apt", "models", "post_install", "port", "health", "data"))
+    if manifest["schema_version"] != 1 or manifest["id"] != component_id:
+        fail(f"The manifest must be schema_version 1 for {component_id}.")
+    if not isinstance(manifest["python"], str) or not PYTHON.match(manifest["python"]):
+        fail("The manifest python must be a 3.10 to 3.13 version such as 3.11.")
+    venv = manifest["venv"]
+    if not isinstance(venv, str) or not (REL_PATH.match(venv) or (ROOT.match(venv) and venv != HOME)):
+        fail("The manifest venv must be a relative folder or /home/dwemer/<folder>.")
+    variants = manifest["variants"]
+    if not isinstance(variants, dict) or not variants or set(variants) - set(CHANNELS):
+        fail(f"The manifest variants must be some of {', '.join(CHANNELS)}.")
+    for channel, variant in variants.items():
+        require_keys(variant, f"Variant {channel}", ("lock",), ("no_deps",))
+        rel_path(variant["lock"], f"Variant {channel} lock")
+        if not isinstance(variant.get("no_deps", False), bool):
+            fail(f"Variant {channel} no_deps must be true or false.")
+    modes = manifest["modes"]
+    if not isinstance(modes, dict) or not modes or len(modes) > 8:
+        fail("The manifest needs one to eight modes.")
+    for name, mode in modes.items():
+        if not MODE.match(name):
+            fail(f"Mode {name} has an invalid name.")
+        require_keys(mode, f"Mode {name}", ("start", "variants"))
+        rel_path(mode["start"], f"Mode {name} start")
+        if (not isinstance(mode["variants"], list) or not mode["variants"]
+                or any(channel not in variants for channel in mode["variants"])):
+            fail(f"Mode {name} must list variants the manifest declares.")
+    default = manifest["default_mode"]
+    require_keys(default, "default_mode", ("gpu", "cpu"))
+    if default["gpu"] not in modes or default["cpu"] not in modes:
+        fail("default_mode must name declared modes for gpu and cpu.")
+    apt = manifest.get("apt", [])
+    if not isinstance(apt, list) or len(apt) > 32 or any(not isinstance(p, str) or not APT_NAME.match(p) for p in apt):
+        fail("The manifest apt list must hold at most 32 Debian package names.")
+    models = manifest.get("models", [])
+    if not isinstance(models, list) or len(models) > 16:
+        fail("The manifest may declare at most 16 models.")
+    for index, model in enumerate(models):
+        label = f"Model {index + 1}"
+        require_keys(model, label, ("url", "sha256", "size", "dest"), ("modes", "extract"))
+        if not isinstance(model["url"], str) or not model["url"].startswith("https://"):
+            fail(f"{label} needs an https URL.")
+        if not isinstance(model["sha256"], str) or not SHA256.match(model["sha256"]):
+            fail(f"{label} needs a SHA-256.")
+        if not isinstance(model["size"], int) or model["size"] <= 0:
+            fail(f"{label} needs its size in bytes.")
+        rel_path(model["dest"], f"{label} dest")
+        if model.get("extract") not in (None, "tar.bz2", "tar.gz"):
+            fail(f"{label} extract must be tar.bz2 or tar.gz.")
+        if any(mode not in modes for mode in model.get("modes", [])):
+            fail(f"{label} lists an unknown mode.")
+    smoke = manifest["smoke"]
+    if not isinstance(smoke, list) or not smoke or any(not isinstance(arg, str) for arg in smoke):
+        fail("The manifest smoke test must be a list of Python arguments.")
+    post = manifest.get("post_install")
+    if post is not None and (not isinstance(post, list) or not post or any(not isinstance(a, str) for a in post)):
+        fail("post_install must be a list of Python arguments.")
+    port = manifest.get("port")
+    if port is not None and (not isinstance(port, int) or not 1024 <= port <= 65535):
+        fail("The manifest port must be 1024 to 65535.")
+    health = manifest.get("health")
+    if health is not None and (not isinstance(health, str) or not re.match(r"^/[A-Za-z0-9._/-]{0,63}\Z", health)):
+        fail("The manifest health path must start with /.")
+    data = manifest.get("data", [])
+    if not isinstance(data, list) or len(data) > 16:
+        fail("The manifest data list may hold at most 16 folders.")
+    for entry in data:
+        rel_path(entry, "Data folder")
+    return manifest
+
+
+# ---------------------------------------------------------------- environment
+
+
+def sources():
+    data = read_trusted_json(SOURCES_PATH)
+    return validate_sources(data) if data is not None else {}
+
+
+def source(component_id):
+    entry = sources().get(component_id)
+    if entry is None:
+        fail(f"{component_id} is not managed by ddistro_component on this DwemerDistro version.")
+    return entry
+
+
+def selected_gpu_index():
+    """GPU index chosen by install_cuda_dependencies, trusted only from its root-owned state file."""
+    try:
+        info = os.lstat(CUDA_SELECTION)
+    except FileNotFoundError:
+        return 0
+    if not os.path.isfile(CUDA_SELECTION) or os.path.islink(CUDA_SELECTION) or info.st_uid != 0 or info.st_mode & 0o022:
+        return 0
+    with open(CUDA_SELECTION, encoding="utf-8") as handle:
+        for line in handle:
+            key, _, value = line.strip().partition("=")
+            if key == "CUDA_GPU_INDEX" and value.isdigit():
+                return int(value)
+    return 0
+
+
+def gpu_info():
+    """(driver (major, minor), compute capability (major, minor)) of the selected GPU, or None.
+
+    The WSL nvidia-smi is read first: Debian's packaged one can be older than the Windows driver.
+    PyTorch wheels bundle their CUDA runtime, so no CUDA toolkit is needed to use a GPU channel.
+    """
+    for smi in ("/usr/lib/wsl/lib/nvidia-smi", shutil.which("nvidia-smi")):
+        if not smi or not os.path.exists(smi):
+            continue
+        try:
+            output = subprocess.run([smi, "--query-gpu=index,driver_version,compute_cap", "--format=csv,noheader"],
+                                    capture_output=True, text=True, timeout=10, check=True).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        rows = {}
+        for line in output.splitlines():
+            match = re.match(r"\s*(\d+)\s*,\s*(\d+)\.(\d+)[^,]*,\s*(\d+)\.(\d+)", line)
+            if match:
+                index, driver_major, driver_minor, compute_major, compute_minor = (int(g) for g in match.groups())
+                rows[index] = ((driver_major, driver_minor), (compute_major, compute_minor))
+        if rows:
+            return rows.get(selected_gpu_index(), rows[min(rows)])
+    return None
+
+
+def available_channels(gpu):
+    """PyTorch channels this machine can run, best first; cpu is always last."""
+    channels = []
+    if gpu:
+        driver, compute = gpu
+        if compute >= (7, 5):
+            channels += [c for c in ("cu130", "cu128") if driver >= CHANNEL_DRIVERS[c]]
+        elif compute >= (5, 0) and driver >= CHANNEL_DRIVERS["cu118"]:
+            channels.append("cu118")
+    channels.append("cpu")
+    return channels
+
+
+def choose(manifest, requested_mode, channels):
+    """Pick (mode, channel): the requested or default mode, then its best available variant."""
+    gpu_ready = any(channel != "cpu" for channel in channels)
+    mode = requested_mode or manifest["default_mode"]["gpu" if gpu_ready else "cpu"]
+    if mode not in manifest["modes"]:
+        fail(f"{manifest['id']} has no mode {mode}; choose one of {', '.join(manifest['modes'])}.")
+    for channel in channels:
+        if channel in manifest["modes"][mode]["variants"]:
+            return mode, channel
+    fail(f"Mode {mode} needs one of {', '.join(manifest['modes'][mode]['variants'])}, "
+         f"but this machine supports {', '.join(channels)}.")
+
+
+def account():
+    return pwd.getpwnam(USER)
+
+
+def dwemer_env(extra=None):
+    env = {"HOME": HOME, "USER": USER, "LOGNAME": USER, "LANG": "C.UTF-8",
+           "PATH": "/usr/local/bin:/usr/bin:/bin", "GIT_TERMINAL_PROMPT": "0",
+           "UV_CACHE_DIR": f"{HOME}/.cache/uv", "UV_LINK_MODE": "hardlink",
+           "UV_PYTHON_INSTALL_DIR": f"{HOME}/.local/share/dwemerdistro-python",
+           "UV_PYTHON_PREFERENCE": "only-managed", "UV_NO_PROGRESS": "1"}
+    env.update(extra or {})
+    return env
+
+
+def as_dwemer(argv, cwd=HOME, extra_env=None, capture=False, timeout=None):
+    """Run argv as dwemer with a clean environment; output streams to the caller unless captured."""
+    command = argv if os.geteuid() != 0 else ["/usr/sbin/runuser", "-u", USER, "--"] + argv
+    result = subprocess.run(command, cwd=cwd, env=dwemer_env(extra_env), timeout=timeout,
+                            stdin=subprocess.DEVNULL, capture_output=capture, text=capture)
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip()[-400:] if capture else ""
+        fail(f"{' '.join(argv[:3])} failed with exit code {result.returncode}. {detail}".strip())
+    return result.stdout if capture else ""
+
+
+def uv_binary():
+    try:
+        return subprocess.run([UV_HELPER], capture_output=True, text=True, check=True, timeout=600).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        fail("uv could not be installed. Check the network, then update DwemerDistro and retry.")
+
+
+# ---------------------------------------------------------------- receipts
+
+
+def receipt_path(component_id):
+    return os.path.join(RECEIPT_DIR, f"{component_id}.json")
+
+
+def read_receipt(component_id):
+    receipt = read_trusted_json(receipt_path(component_id))
+    if receipt is not None and (receipt.get("id") != component_id or receipt.get("state") not in STATES):
+        fail(f"The receipt for {component_id} is not valid.")
+    return receipt
+
+
+def write_receipt(component_id, receipt):
+    os.makedirs(RECEIPT_DIR, mode=0o755, exist_ok=True)
+    os.chown(RECEIPT_DIR, 0, 0)
+    os.chmod(RECEIPT_DIR, 0o755)
+    temporary = receipt_path(component_id) + ".new"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(receipt, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, receipt_path(component_id))
+
+
+def remove_receipt(component_id):
+    try:
+        os.remove(receipt_path(component_id))
+    except FileNotFoundError:
+        pass
+
+
+# ---------------------------------------------------------------- filesystem helpers
+
+
+def inside(root, relative):
+    path = posixpath.normpath(posixpath.join(root, relative))
+    if path != root and not path.startswith(root + "/"):
+        fail(f"{relative} leaves the component folder.")
+    return path
+
+
+def venv_path(manifest, root):
+    return manifest["venv"] if manifest["venv"].startswith("/") else inside(root, manifest["venv"])
+
+
+def remove_tree(path):
+    """Delete a folder or file under /home/dwemer, never following a link out of it."""
+    if not path.startswith(HOME + "/") or path.rstrip("/") == HOME:
+        fail(f"Refusing to remove {path}.")
+    if os.path.islink(path) or os.path.isfile(path):
+        os.remove(path)
+    elif os.path.isdir(path):
+        shutil.rmtree(path)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+# ---------------------------------------------------------------- source checkout
+
+
+def dwemer_ok(argv, cwd):
+    command = argv if os.geteuid() != 0 else ["/usr/sbin/runuser", "-u", USER, "--"] + argv
+    return subprocess.run(command, cwd=cwd, env=dwemer_env(), capture_output=True).returncode == 0
+
+
+def fetch_commit(entry):
+    root = entry["root"]
+    if not dwemer_ok(["git", "cat-file", "-e", entry["commit"] + "^{commit}"], root):
+        log(f"Fetching {entry['commit'][:12]}")
+        as_dwemer(["git", "fetch", "--quiet", "--depth", "1", entry["repo"], entry["commit"]], cwd=root)
+
+
+def checked_manifest(raw, entry, component_id):
+    if hashlib.sha256(raw).hexdigest() != entry["manifest_sha256"]:
+        fail(f"{MANIFEST_NAME} at {entry['commit'][:12]} does not match the pinned SHA-256.")
+    return validate_manifest(parse_json(raw, MANIFEST_NAME), component_id)
+
+
+def checkout(component_id, entry):
+    """Bring the component folder to the pinned commit as dwemer, refusing to touch local edits."""
+    root = entry["root"]
+    if os.path.islink(root):
+        fail(f"{root} is a link; refusing to manage it.")
+    if not os.path.exists(root):
+        log(f"Cloning {entry['repo']} into {root}")
+        as_dwemer(["git", "clone", "--quiet", "--no-checkout", entry["repo"], root])
+    elif not os.path.isdir(os.path.join(root, ".git")):
+        fail(f"{root} exists but is not a Git checkout; it was left unchanged.")
+    else:
+        dirty = as_dwemer(["git", "-c", "core.fileMode=false", "status", "--porcelain", "--untracked-files=no"],
+                          cwd=root, capture=True).strip()
+        if dirty:
+            fail(f"{root} has local changes, which were left unchanged:\n{dirty}")
+    fetch_commit(entry)
+    as_dwemer(["git", "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", entry["commit"]], cwd=root)
+    with open(os.path.join(root, MANIFEST_NAME), "rb") as handle:
+        return checked_manifest(handle.read(MAX_JSON_BYTES + 1), entry, component_id)
+
+
+def pinned_manifest(component_id, entry):
+    """The pinned manifest read from Git without changing the checkout, or None when unavailable."""
+    root = entry["root"]
+    if not os.path.isdir(os.path.join(root, ".git")):
+        return None
+    try:
+        fetch_commit(entry)
+        raw = as_dwemer(["git", "show", f"{entry['commit']}:{MANIFEST_NAME}"], cwd=root, capture=True)
+        return checked_manifest(raw.encode("utf-8"), entry, component_id)
+    except ComponentError as error:
+        log(f"The pinned manifest could not be read ({error}); removing only {root}.")
+        return None
+
+
+# ---------------------------------------------------------------- install steps
+
+
+def install_apt(packages):
+    missing = [name for name in packages if subprocess.run(
+        ["dpkg-query", "-W", "-f=${Status}", name], capture_output=True, text=True).stdout != "install ok installed"]
+    if not missing:
+        return
+    log(f"Installing system packages: {' '.join(missing)}")
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    for argv in (["apt-get", "update"], ["apt-get", "install", "-y", "--no-install-recommends", *missing]):
+        if subprocess.run(argv, env=env, stdin=subprocess.DEVNULL).returncode != 0:
+            fail(f"{' '.join(argv[:2])} failed.")
+
+
+def fetch_models(manifest, root, mode):
+    """Download each model this mode needs, verify size and SHA-256, then move it into place."""
+    for model in manifest.get("models", []):
+        if model.get("modes") and mode not in model["modes"]:
+            continue
+        dest = inside(root, model["dest"])
+        marker = dest + ".sha256" if model.get("extract") else None
+        if marker and os.path.isdir(dest) and os.path.isfile(marker):
+            with open(marker, encoding="utf-8") as handle:
+                if handle.read().strip() == model["sha256"]:
+                    continue
+        elif not marker and os.path.isfile(dest) and os.path.getsize(dest) == model["size"] \
+                and sha256_file(dest) == model["sha256"]:
+            continue
+        part = dest + ".part"
+        log(f"Downloading {model['dest']} ({model['size'] // (1 << 20)} MiB)")
+        as_dwemer(["mkdir", "-p", os.path.dirname(dest)])
+        as_dwemer(["curl", "--fail", "--location", "--proto", "=https", "--retry", "3", "--silent",
+                   "--show-error", "-o", part, model["url"]])
+        if os.path.getsize(part) != model["size"] or sha256_file(part) != model["sha256"]:
+            remove_tree(part)
+            fail(f"{model['dest']} did not match its pinned size and SHA-256; the download was discarded.")
+        if not marker:
+            as_dwemer(["mv", "-f", part, dest])
+            continue
+        staging = dest + ".new"
+        if os.path.exists(staging):
+            remove_tree(staging)
+        flag = "-xjf" if model["extract"] == "tar.bz2" else "-xzf"
+        as_dwemer(["mkdir", "-p", staging])
+        as_dwemer(["tar", flag, part, "-C", staging, "--strip-components=1", "--no-same-owner"])
+        if os.path.exists(dest):
+            remove_tree(dest)
+        as_dwemer(["mv", staging, dest])
+        remove_tree(part)
+        as_dwemer(["sh", "-c", 'printf "%s\\n" "$1" > "$2"', "sh", model["sha256"], marker])
+
+
+def build_venv(manifest, root, channel, uv, staging):
+    """Build the locked venv at its staging path, beside the current one."""
+    variant = manifest["variants"][channel]
+    lock = inside(root, variant["lock"])
+    if not os.path.isfile(lock):
+        fail(f"{variant['lock']} is missing from the pinned commit.")
+    if os.path.lexists(staging):
+        remove_tree(staging)
+    log(f"Preparing Python {manifest['python']}")
+    as_dwemer([uv, "python", "install", manifest["python"]])
+    python = as_dwemer([uv, "python", "find", manifest["python"]], capture=True).strip()
+    log(f"Building the {channel} environment from {variant['lock']}")
+    as_dwemer([uv, "venv", "--quiet", "--relocatable", "--python", python, staging], cwd=root)
+    # The lock pins versions and hashes; --torch-backend points PyTorch packages at their channel's index.
+    argv = [uv, "pip", "install", "--python", os.path.join(staging, "bin", "python"), "--require-hashes",
+            "--torch-backend", channel, "-r", lock]
+    if variant.get("no_deps"):
+        argv.append("--no-deps")
+    as_dwemer(argv, cwd=root)
+
+
+def component_pids(root, venv):
+    """Processes owned by dwemer that run from the component folder or its venv."""
+    uid = account().pw_uid
+    found = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit() or int(name) == os.getpid():
+            continue
+        try:
+            if os.stat(f"/proc/{name}").st_uid != uid:
+                continue
+            cwd = os.readlink(f"/proc/{name}/cwd")
+            with open(f"/proc/{name}/cmdline", "rb") as handle:
+                cmdline = handle.read().replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            continue
+        if any(path == cwd or cwd.startswith(path + "/") or path + "/" in cmdline for path in (root, venv)):
+            found.append(int(name))
+    return found
+
+
+def stop_component(root, venv):
+    """Stop the component's processes; returns True when something was running."""
+    pids = component_pids(root, venv)
+    if not pids:
+        return False
+    log("Stopping the running service")
+    for sig, wait in ((signal.SIGTERM, 10), (signal.SIGKILL, 2)):
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline and component_pids(root, venv):
+            time.sleep(0.5)
+        pids = component_pids(root, venv)
+        if not pids:
+            break
+    return True
+
+
+def link_start(root, start):
+    target = inside(root, start)
+    if not os.path.isfile(target):
+        fail(f"The start script {start} is missing.")
+    as_dwemer(["chmod", "+x", target])
+    as_dwemer(["ln", "-sfn", target, os.path.join(root, "start.sh")])
+
+
+def install(component_id, requested_mode):
+    entry = source(component_id)
+    previous = read_receipt(component_id)
+    uv = uv_binary()
+    manifest = checkout(component_id, entry)
+    root = entry["root"]
+    mode, channel = choose(manifest, requested_mode, available_channels(gpu_info()))
+    log(f"Installing {component_id} in {mode} mode ({channel})")
+    write_receipt(component_id, {"schema_version": 1, "id": component_id, "state": "installing", "updated_at": now(),
+                                 "previous": previous})
+    staging = venv_path(manifest, root) + ".new"
+    try:
+        install_apt(manifest.get("apt", []))
+        fetch_models(manifest, root, mode)
+        build_venv(manifest, root, channel, uv, staging)
+        python = os.path.join(staging, "bin", "python")
+        extra = {"DDISTRO_COMPONENT_MODE": mode, "DDISTRO_COMPONENT_VARIANT": channel}
+        if manifest.get("post_install"):
+            log("Running the component's post-install step")
+            as_dwemer([python, *manifest["post_install"]], cwd=root, extra_env=extra)
+        log("Running the smoke test")
+        as_dwemer([python, *manifest["smoke"]], cwd=root, extra_env=extra, timeout=900)
+        target = venv_path(manifest, root)
+        was_running = stop_component(root, target)
+        old = target + ".old"
+        if os.path.lexists(old):
+            remove_tree(old)
+        if os.path.islink(target):
+            remove_tree(target)
+        elif os.path.lexists(target):
+            as_dwemer(["mv", target, old])
+        as_dwemer(["mv", staging, target])
+        staging = None
+        if os.path.lexists(old):
+            remove_tree(old)
+        link_start(root, manifest["modes"][mode]["start"])
+        if was_running:
+            log("Starting the service again")
+            subprocess.run(["/usr/sbin/runuser", "-u", USER, "--", os.path.join(root, "start.sh")],
+                           cwd=root, env=dwemer_env(), stdin=subprocess.DEVNULL)
+    except BaseException as error:
+        if staging and os.path.lexists(staging):
+            remove_tree(staging)
+        if previous:
+            write_receipt(component_id, previous)
+        else:
+            write_receipt(component_id, {"schema_version": 1, "id": component_id, "state": "failed",
+                                         "updated_at": now(), "error": str(error)[:500]})
+        raise
+    lock = inside(root, manifest["variants"][channel]["lock"])
+    write_receipt(component_id, {
+        "schema_version": 1, "id": component_id, "state": "ready", "updated_at": now(),
+        "commit": entry["commit"], "manifest_sha256": entry["manifest_sha256"], "lock_sha256": sha256_file(lock),
+        "mode": mode, "variant": channel, "python": manifest["python"], "root": root,
+        "venv": venv_path(manifest, root), "port": manifest.get("port"), "health": manifest.get("health"),
+        "models": [inside(root, m["dest"]) for m in manifest.get("models", [])
+                   if not m.get("modes") or mode in m["modes"]],
+        "data": manifest.get("data", [])})
+    log(f"{component_id} is installed ({mode}, {channel}).")
+
+
+def uninstall(component_id, remove_data):
+    entry = source(component_id)
+    root = entry["root"]
+    receipt = read_receipt(component_id)
+    manifest = None if receipt and receipt.get("venv") else pinned_manifest(component_id, entry)
+    venv = (receipt or {}).get("venv") or (venv_path(manifest, root) if manifest else None)
+    stop_component(root, venv or root)
+    if venv and venv != root:
+        for path in (venv, venv + ".new", venv + ".old"):
+            if os.path.lexists(path):
+                remove_tree(path)
+    if os.path.isdir(root) and not os.path.islink(root):
+        keep = set() if remove_data else {posixpath.normpath(p).split("/")[0]
+                                          for p in (receipt or manifest or {}).get("data", [])}
+        if keep:
+            for name in os.listdir(root):
+                if name not in keep:
+                    remove_tree(os.path.join(root, name))
+            log(f"Kept {', '.join(sorted(keep))} in {root}.")
+        else:
+            remove_tree(root)
+    remove_receipt(component_id)
+    log(f"{component_id} is uninstalled.")
+
+
+# ---------------------------------------------------------------- status
+
+
+def probe(port, path):
+    if not port:
+        return None
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path or '/'}", timeout=3) as response:
+            return "healthy" if response.status < 400 else "unhealthy"
+    except Exception:
+        return "stopped"
+
+
+def install_running():
+    """True while an install holds the component lock."""
+    try:
+        fd = os.open(LOCK_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def status(component_id=None):
+    entries = sources()
+    ids = [component_id] if component_id else sorted(entries)
+    result = []
+    for cid in ids:
+        entry = entries.get(cid)
+        if entry is None:
+            result.append({"id": cid, "managed": False})
+            continue
+        receipt = read_receipt(cid)
+        if receipt is None:
+            state = "unmanaged" if os.path.exists(entry["root"]) else "absent"
+        else:
+            state = receipt["state"]
+            if state == "installing" and not install_running():
+                state = "interrupted"
+        item = {"id": cid, "managed": True, "state": state, "pinned_commit": entry["commit"]}
+        if receipt and receipt["state"] == "ready":
+            item.update({key: receipt.get(key) for key in ("mode", "variant", "python", "commit", "updated_at")})
+            item["update_available"] = receipt.get("commit") != entry["commit"]
+            item["service"] = probe(receipt.get("port"), receipt.get("health"))
+        elif receipt and receipt["state"] == "failed":
+            item["error"] = receipt.get("error")
+        result.append(item)
+    print(json.dumps({"components": result}, indent=2))
+
+
+# ---------------------------------------------------------------- entry point
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if len(argv) >= 2 else 2
+    command, args = argv[1], argv[2:]
+    if command == "status":
+        status(args[0] if args else None)
+        return 0
+    if command in ("supports", "managed"):
+        if len(args) != 1:
+            fail(f"Usage: ddistro_component {command} <id>")
+        if command == "supports":
+            return 0 if args[0] in sources() else 1
+        return 0 if args[0] in sources() and read_receipt(args[0]) is not None else 1
+    if command not in ("install", "update", "repair", "uninstall"):
+        fail(f"Unknown command {command}.")
+    if os.geteuid() != 0:
+        fail(f"ddistro_component {command} must run as root.")
+    if not args or not ID.match(args[0]):
+        fail(f"Usage: ddistro_component {command} <id>")
+    component_id, options = args[0], args[1:]
+    os.umask(0o022)
+    with open(LOCK_PATH, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            fail("Another component install is running. Wait for it to finish.")
+        if command == "uninstall":
+            if options not in ([], ["--remove-data"]):
+                fail("Usage: ddistro_component uninstall <id> [--remove-data]")
+            uninstall(component_id, options == ["--remove-data"])
+        else:
+            mode = None
+            if options:
+                if len(options) != 2 or options[0] != "--mode" or not MODE.match(options[1]):
+                    fail(f"Usage: ddistro_component {command} <id> [--mode MODE]")
+                mode = options[1]
+            elif command != "install":
+                mode = (read_receipt(component_id) or {}).get("mode")
+            install(component_id, mode)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except ComponentError as error:
+        print(f"[ddistro_component] ERROR: {error}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("[ddistro_component] Cancelled; the previous install was kept.", file=sys.stderr, flush=True)
+        sys.exit(130)
