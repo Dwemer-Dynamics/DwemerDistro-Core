@@ -186,7 +186,7 @@ def validate_manifest(manifest, component_id):
         fail("The manifest may declare at most 16 models.")
     for index, model in enumerate(models):
         label = f"Model {index + 1}"
-        require_keys(model, label, ("url", "sha256", "size", "dest"), ("modes", "extract"))
+        require_keys(model, label, ("url", "sha256", "size", "dest"), ("modes",))
         if not isinstance(model["url"], str) or not model["url"].startswith("https://"):
             fail(f"{label} needs an https URL.")
         if not isinstance(model["sha256"], str) or not SHA256.match(model["sha256"]):
@@ -194,8 +194,6 @@ def validate_manifest(manifest, component_id):
         if not isinstance(model["size"], int) or model["size"] <= 0:
             fail(f"{label} needs its size in bytes.")
         rel_path(model["dest"], f"{label} dest")
-        if model.get("extract") not in (None, "tar.bz2", "tar.gz"):
-            fail(f"{label} extract must be tar.bz2 or tar.gz.")
         if any(mode not in modes for mode in model.get("modes", [])):
             fail(f"{label} lists an unknown mode.")
     smoke = manifest["smoke"]
@@ -474,13 +472,7 @@ def fetch_models(manifest, root, mode):
         if model.get("modes") and mode not in model["modes"]:
             continue
         dest = inside(root, model["dest"])
-        marker = dest + ".sha256" if model.get("extract") else None
-        if marker and os.path.isdir(dest) and os.path.isfile(marker):
-            with open(marker, encoding="utf-8") as handle:
-                if handle.read().strip() == model["sha256"]:
-                    continue
-        elif not marker and os.path.isfile(dest) and os.path.getsize(dest) == model["size"] \
-                and sha256_file(dest) == model["sha256"]:
+        if os.path.isfile(dest) and os.path.getsize(dest) == model["size"] and sha256_file(dest) == model["sha256"]:
             continue
         part = dest + ".part"
         log(f"Downloading {model['dest']} ({model['size'] // (1 << 20)} MiB)")
@@ -490,20 +482,7 @@ def fetch_models(manifest, root, mode):
         if os.path.getsize(part) != model["size"] or sha256_file(part) != model["sha256"]:
             remove_tree(part)
             fail(f"{model['dest']} did not match its pinned size and SHA-256; the download was discarded.")
-        if not marker:
-            as_dwemer(["mv", "-f", part, dest])
-            continue
-        staging = dest + ".new"
-        if os.path.exists(staging):
-            remove_tree(staging)
-        flag = "-xjf" if model["extract"] == "tar.bz2" else "-xzf"
-        as_dwemer(["mkdir", "-p", staging])
-        as_dwemer(["tar", flag, part, "-C", staging, "--strip-components=1", "--no-same-owner"])
-        if os.path.exists(dest):
-            remove_tree(dest)
-        as_dwemer(["mv", staging, dest])
-        remove_tree(part)
-        as_dwemer(["sh", "-c", 'printf "%s\\n" "$1" > "$2"', "sh", model["sha256"], marker])
+        as_dwemer(["mv", "-f", part, dest])
 
 
 def build_venv(manifest, root, channel, uv, staging):

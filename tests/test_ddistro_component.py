@@ -60,7 +60,7 @@ class ManifestTests(unittest.TestCase):
         self.check(lambda m: m.update(apt=["bad name"]))
         self.check(lambda m: m["models"][0].update(url="http://insecure"))
         self.check(lambda m: m["models"][0].update(dest="models/../../x"))
-        self.check(lambda m: m["models"][0].update(extract="zip"))
+        self.check(lambda m: m["models"][0].update(extract="tar.bz2"))
         self.check(lambda m: m.update(smoke="python -c x"))
         self.check(lambda m: m.update(port=80))
 
