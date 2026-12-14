@@ -526,7 +526,7 @@ def pinned_manifest(component_id, entry):
         raw = as_dwemer(["git", "show", f"{entry['commit']}:{MANIFEST_NAME}"], cwd=root, capture=True)
         return checked_manifest(raw.encode("utf-8"), entry, component_id)
     except ComponentError as error:
-        log(f"The pinned manifest could not be read ({error}); removing only {root}.")
+        log(f"The pinned manifest could not be read ({error}).")
         return None
 
 
