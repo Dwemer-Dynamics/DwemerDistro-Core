@@ -510,7 +510,8 @@ component_managed() {
     /usr/local/bin/ddistro_component managed "$1" >/dev/null 2>&1 && return 0
     # Fail closed: when Core cannot answer (an unreadable receipt, a broken install), the old update path could
     # delete kept data or clone a removed component back, so stop instead of guessing.
-    status="$(/usr/local/bin/ddistro_component status "$1" 2>/dev/null)" || component_check_failed "$1"
+    status="$(/usr/local/bin/ddistro_component status "$1" 2>/dev/null)" ||
+        component_check_failed "$1" "$(/usr/local/bin/ddistro_component status "$1" 2>&1 >/dev/null | tail -n 1 | sed 's/^.*ERROR: //')"
     root="$(printf '%s' "$status" | python3 -c 'import json, sys; c = json.load(sys.stdin)["components"][0]; print(c.get("root", "") if c.get("managed") else "")' 2>/dev/null)" ||
         component_check_failed "$1"
     # Not a component Core manages: update it the old way.
