@@ -15,7 +15,14 @@ fi
 echo "=== DwemerDistro Mimic3 setup ==="
 echo "Installing into $VENV_DIR without removing unrelated user data."
 
-python3 -m venv "$VENV_DIR"
+# mycroft-plugin-tts-mimic3 needs numpy 1.26, which has no Python 3.13 wheels; Debian 13's python3 is 3.13.
+PYTHON311="$(/usr/local/bin/ddistro_python311)"
+if [ -e "$VENV_DIR/bin/python" ] &&
+   [ "$("$VENV_DIR/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)" != "3.11" ]; then
+    echo "Rebuilding the Mimic3 environment with Python 3.11."
+    rm -rf "$VENV_DIR"
+fi
+"$PYTHON311" -m venv "$VENV_DIR"
 # shellcheck disable=SC1091
 source "$VENV_DIR/bin/activate"
 
