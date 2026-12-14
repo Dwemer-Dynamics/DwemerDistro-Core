@@ -12,6 +12,18 @@
       "commit": "abe490732833277abbcf6de7b78622faa91ecfaa",
       "root": "/home/dwemer/xtts-api-server",
       "manifest_sha256": "379bc8f2e3e45728ac2e44326e440c188a00de9817db7cd8895250c8b4bbcad2"
+    },
+    "minime": {
+      "repo": "https://github.com/Dwemer-Dynamics/minime-t5",
+      "commit": "4a8409f7520cbb36d08651f2e39a3c71ed6c1c46",
+      "root": "/home/dwemer/minime-t5",
+      "manifest_sha256": "708582ca227bac8dc6b50df773e3ef44a1d60195b9101830ba86f3fea10bb06c"
+    },
+    "localwhisper": {
+      "repo": "https://github.com/Dwemer-Dynamics/remote-faster-whisper",
+      "commit": "41b1cfc8714bf7e032cbf32d5470ce541d49eae5",
+      "root": "/home/dwemer/remote-faster-whisper",
+      "manifest_sha256": "54313fce6bf2c9575a2d558776c968cb398fa6bda88bb01f1b96354b960c6777"
     }
   }
 }
