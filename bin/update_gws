@@ -496,9 +496,15 @@ preserve_fast_forward() {
     return 0
 }
 
-# Components installed by ddistro_component sit at a pinned commit and are updated only through it.
+# Components installed by ddistro_component sit at a pinned commit and are updated only through it. A component
+# folder without .git holds the data an uninstall kept; it is left for a later install, never cloned over or pulled.
 component_managed() {
-    [ -x /usr/local/bin/ddistro_component ] && /usr/local/bin/ddistro_component managed "$1" >/dev/null 2>&1
+    local root
+    [ -x /usr/local/bin/ddistro_component ] || return 1
+    /usr/local/bin/ddistro_component managed "$1" >/dev/null 2>&1 && return 0
+    root="$(/usr/local/bin/ddistro_component status "$1" 2>/dev/null |
+        python3 -c 'import json, sys; c = json.load(sys.stdin)["components"][0]; print(c.get("root", "") if c.get("managed") else "")' 2>/dev/null)"
+    [ -n "$root" ] && [ -d "$root" ] && [ ! -e "$root/.git" ]
 }
 
 # Update one installed component: preserve_component LABEL REPO "INSTALLER PATHS" ORIGIN [LEGACY...].
