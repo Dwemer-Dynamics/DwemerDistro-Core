@@ -171,12 +171,8 @@ case "$component" in
             awk '$4 == "installed" {print $1}' |
             grep -E '^(cuda-[a-z0-9-]+-[0-9]+-[0-9]+|cuda-toolkit(-[0-9]+(-[0-9]+)?)?(-config-common)?|libnvvm(-dev)?-[0-9]+-[0-9]+|libnvptxcompiler(-dev)?-[0-9]+-[0-9]+|libcublas(-dev)?-[0-9]+-[0-9]+|libcufft(-dev)?-[0-9]+-[0-9]+|libcufile(-dev)?-[0-9]+-[0-9]+|libcurand(-dev)?-[0-9]+-[0-9]+|libcusolver(-dev)?-[0-9]+-[0-9]+|libcusparse(-dev)?-[0-9]+-[0-9]+|libnpp(-dev)?-[0-9]+-[0-9]+|libnvjitlink(-dev)?-[0-9]+-[0-9]+|libnvjpeg(-dev)?-[0-9]+-[0-9]+|libnvfatbin(-dev)?-[0-9]+-[0-9]+|nsight-(compute|systems)-[0-9.-]+|gds-tools-[0-9]+-[0-9]+)$' |
             grep -v '^cuda-keyring$' || true)
-        if [ "${#packages[@]}" -eq 0 ]; then
-            log "CUDA is not installed."
-        else
-            purge_only "${packages[@]}"
-        fi
+        [ "${#packages[@]}" -eq 0 ] || purge_only "${packages[@]}"
         rm -f /var/lib/dwemerdistro/cuda-selection.env "$HOME_DIR/.cuda_config"
-        log "CUDA is uninstalled."
+        if [ "${#packages[@]}" -eq 0 ]; then log "CUDA is not installed."; else log "CUDA is uninstalled."; fi
         ;;
 esac
