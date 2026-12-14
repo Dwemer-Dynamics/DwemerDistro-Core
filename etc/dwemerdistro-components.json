@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_version": "2026.12.14-1",
+  "catalog_version": "2026.12.14-2",
   "components": [
     {"id": "cuda", "aliases": [], "name": "CUDA", "role": "gpu_runtime", "listed": true,
      "installed": {"any": [{"which": "nvcc"}, {"exists": "/usr/bin/nvcc"}, {"exists": "/usr/local/cuda/bin/nvcc"}]}},
@@ -18,7 +18,7 @@
      "installed": {"all": [{"file": "/home/dwemer/audio.cpp/build/bin/audiocpp_server"}, {"exists": "/home/dwemer/audio.cpp/start.sh"}]},
      "startup": {"all": [{"exists": "/home/dwemer/audio.cpp/start.sh"}]}},
     {"id": "pockettts", "aliases": ["pocket_tts"], "name": "Pocket-TTS (CPU / Python)", "role": "tts", "listed": true,
-     "installed": {"exists": "/home/dwemer/pocket-tts/venv/bin/python"},
+     "installed": {"exists": "/home/dwemer/pocket-tts/venv/pyvenv.cfg"},
      "startup": {"all": [{"exists": "/home/dwemer/pocket-tts/start.sh"}]}},
     {"id": "higgs", "aliases": [], "name": "Higgs TTS 3", "role": "tts", "listed": true,
      "installed": {"all": [{"file": "/home/dwemer/higgs-tts/runtime/audiocpp_server"}, {"file": "/home/dwemer/higgs-tts/server.json"}]},
@@ -33,7 +33,7 @@
      "installed": {"exists": "/home/dwemer/python-tts"},
      "startup": {"all": [{"exists": "/home/dwemer/xtts-api-server/start.sh"}]}},
     {"id": "pipertts", "aliases": ["piper"], "name": "Piper-TTS", "role": "tts", "listed": true,
-     "installed": {"glob": "/home/dwemer/python-piper/lib/python*/site-packages/piper/__init__.py"},
+     "installed": {"any": [{"glob": "/home/dwemer/python-piper/lib/python*/site-packages/piper/__init__.py"}, {"glob": "/home/dwemer/python-piper/lib/python*/site-packages/piper_tts/__init__.py"}]},
      "startup": {"all": [{"exists": "/home/dwemer/piper/start.sh"}]}},
     {"id": "parakeet", "aliases": [], "name": "Parakeet STT", "role": "stt", "listed": true,
      "installed": {"exists": "/home/dwemer/parakeet-api-server/venv"},
