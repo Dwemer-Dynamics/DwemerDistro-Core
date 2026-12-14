@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_version": "2026.12.01-1",
+  "catalog_version": "2026.12.14-1",
   "components": [
     {"id": "cuda", "aliases": [], "name": "CUDA", "role": "gpu_runtime", "listed": true,
      "installed": {"any": [{"which": "nvcc"}, {"exists": "/usr/bin/nvcc"}, {"exists": "/usr/local/cuda/bin/nvcc"}]}},
@@ -33,8 +33,8 @@
      "installed": {"exists": "/home/dwemer/python-tts"},
      "startup": {"all": [{"exists": "/home/dwemer/xtts-api-server/start.sh"}]}},
     {"id": "pipertts", "aliases": ["piper"], "name": "Piper-TTS", "role": "tts", "listed": true,
-     "installed": {"glob": "/home/dwemer/python-piper/lib/python*/site-packages/piper/const.py"},
-     "startup": {"all": [{"exists": "/home/dwemer/piper/cuda-keyring_1.1-1_all.deb"}, {"exists": "/home/dwemer/piper/start.sh"}]}},
+     "installed": {"glob": "/home/dwemer/python-piper/lib/python*/site-packages/piper/__init__.py"},
+     "startup": {"all": [{"exists": "/home/dwemer/piper/start.sh"}]}},
     {"id": "parakeet", "aliases": [], "name": "Parakeet STT", "role": "stt", "listed": true,
      "installed": {"exists": "/home/dwemer/parakeet-api-server/venv"},
      "startup": {"all": [{"exists": "/home/dwemer/parakeet-api-server/start.sh"}]}},
