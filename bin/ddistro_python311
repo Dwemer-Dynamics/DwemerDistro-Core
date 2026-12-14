@@ -26,10 +26,14 @@ if find_python311; then
 fi
 
 echo "Installing a private Python 3.11 in $PYTHON_DIR..." >&2
-uv_venv="$(mktemp -d)"
-trap 'rm -rf "$uv_venv"' EXIT
-python3 -m venv "$uv_venv" >&2
-"$uv_venv/bin/pip" install --quiet --disable-pip-version-check uv >&2
-UV_PYTHON_INSTALL_DIR="$PYTHON_DIR" UV_PYTHON_BIN_DIR="$PYTHON_DIR/bin" "$uv_venv/bin/uv" python install 3.11 >&2
+# Prefer the root-installed pinned uv; otherwise install the same version into a temporary venv.
+if ! uv_bin="$(/usr/local/bin/ddistro_uv --installed-only 2>/dev/null)"; then
+    uv_venv="$(mktemp -d)"
+    trap 'rm -rf "$uv_venv"' EXIT
+    python3 -m venv "$uv_venv" >&2
+    "$uv_venv/bin/pip" install --quiet --disable-pip-version-check 'uv==0.13.15' >&2
+    uv_bin="$uv_venv/bin/uv"
+fi
+UV_PYTHON_INSTALL_DIR="$PYTHON_DIR" UV_PYTHON_BIN_DIR="$PYTHON_DIR/bin" "$uv_bin" python install 3.11 >&2
 
 find_python311 || { echo "Python 3.11 could not be installed." >&2; exit 1; }

@@ -77,7 +77,7 @@ safe_cleanup() {
         exit 2
     fi
 
-    if pgrep -f 'install_audiocpp_pockettts|ddistro_install.sh|python(3)? -m pip install|(^|[[:space:]/])pip(3)?[[:space:]]+install|uv([[:space:]]+pip)?[[:space:]]+install|npm[[:space:]]+(ci|install)|apt-get install|dpkg --configure' >/dev/null 2>&1; then
+    if pgrep -f 'install_audiocpp_pockettts|ddistro_install.sh|ddistro_component|python(3)? -m pip install|(^|[[:space:]/])pip(3)?[[:space:]]+install|uv([[:space:]]+pip)?[[:space:]]+install|npm[[:space:]]+(ci|install)|apt-get install|dpkg --configure' >/dev/null 2>&1; then
         echo "A component installer is active. Wait for it to finish before cleaning storage."
         exit 3
     fi
@@ -85,7 +85,18 @@ safe_cleanup() {
     apt-get clean
     find /var/lib/apt/lists -mindepth 1 -maxdepth 1 -type f -delete 2>/dev/null || true
     rm -rf "$DWEMER_HOME/.cache/pip" /root/.cache/pip
-    rm -rf "$DWEMER_HOME/.cache/uv" /root/.cache/uv
+    # Component venvs hardlink files from dwemer's uv cache, so deleting it frees little and makes the
+    # next install download everything again; prune only what no longer belongs to a cached package.
+    # With no managed component installed, nothing uses the cache, so clearing it frees the space.
+    if ! compgen -G "/var/lib/dwemerdistro/components/*.json" >/dev/null; then
+        rm -rf "$DWEMER_HOME/.cache/uv"
+    elif uv_bin="$(/usr/local/bin/ddistro_uv --installed-only 2>/dev/null)"; then
+        runuser -u dwemer -- env HOME="$DWEMER_HOME" UV_CACHE_DIR="$DWEMER_HOME/.cache/uv" \
+            "$uv_bin" cache prune --quiet || true
+    else
+        rm -rf "$DWEMER_HOME/.cache/uv"
+    fi
+    rm -rf /root/.cache/uv
     rm -rf "$DWEMER_HOME/.npm/_cacache" /root/.npm/_cacache
     rm -rf "$DWEMER_HOME"/.audio.cpp-build.* "$DWEMER_HOME"/.audiocpp-model-venv.*
 

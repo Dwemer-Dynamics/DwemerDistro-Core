@@ -146,6 +146,8 @@ install -d -o root -g root -m 755 /usr/local/lib/dwemerdistro || exit 1
 # The official product registry. Installed tools read only this root-owned copy, so it goes in
 # before the new tools are copied and before anything below runs ddistro_server or the Python helpers.
 install -o root -g root -m 644 /home/dwemer/dwemerdistro/etc/dwemerdistro-products.json /usr/local/lib/dwemerdistro/products.json || exit 1
+# Component source pins (repository commit and manifest hash); ddistro_component reads only this root-owned copy.
+install -o root -g root -m 644 /home/dwemer/dwemerdistro/etc/dwemerdistro-component-sources.json /usr/local/lib/dwemerdistro/component-sources.json || exit 1
 if ! runuser -u dwemer -- python3 -c 'import json, sys; sys.exit(not isinstance(json.load(open(sys.argv[1]))["products"], list))' /usr/local/lib/dwemerdistro/products.json; then
     print_error "Product registry is not readable by dwemer"
     exit 1
@@ -182,6 +184,9 @@ RETIRED_SCRIPTS
     install -o root -g root -m 755 /home/dwemer/dwemerdistro/bin/ddistro_lmstudio /usr/local/bin/ddistro_lmstudio || exit 1
     # The launcher reads custom mod status as dwemer, so the manager must stay world-readable.
     install -o root -g root -m 755 /home/dwemer/dwemerdistro/bin/ddistro_custom_mod /usr/local/bin/ddistro_custom_mod || exit 1
+    # Component lifecycle manager and its pinned uv installer; the launcher reads component status as dwemer.
+    install -o root -g root -m 755 /home/dwemer/dwemerdistro/bin/ddistro_component /usr/local/bin/ddistro_component || exit 1
+    install -o root -g root -m 755 /home/dwemer/dwemerdistro/bin/ddistro_uv /usr/local/bin/ddistro_uv || exit 1
     # Startup runs the PocketTTS connector helper as dwemer, so it must not stay root-only.
     install -o root -g root -m 755 /home/dwemer/dwemerdistro/bin/sync_pockettts_connectors /usr/local/bin/sync_pockettts_connectors || exit 1
     # Every user runs the ddistro CLI for status and logs; only root may change it.
@@ -350,7 +355,8 @@ install_shipped_config() {
 
 print_step "Copying configuration files to /etc"
 find /home/dwemer/dwemerdistro/etc/ -type f ! -name "php.ini" ! -name "dwemerdistro_services.conf" \
-    ! -name "dwemerdistro-lmstudio.json" ! -name "cuda_config" ! -name "dwemerdistro-products.json" -exec cp {} /etc/ \; 2>/dev/null
+    ! -name "dwemerdistro-lmstudio.json" ! -name "cuda_config" ! -name "dwemerdistro-products.json" \
+    ! -name "dwemerdistro-component-sources.json" -exec cp {} /etc/ \; 2>/dev/null
 if [ $? -eq 0 ]; then
     # The LM Studio helper runs as dwemer and must read the public model catalog. The hash is the
     # catalog shipped before the recorded baseline (v1.0.7 and v1.0.8).

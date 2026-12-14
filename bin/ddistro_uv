@@ -1,0 +1,42 @@
+#!/bin/bash
+# Install the pinned uv release used for component installs, then print its path.
+# Only root installs it (root-owned, checksum-verified); any user may print an installed copy's path.
+# --installed-only prints the path of an installed copy and never downloads.
+set -euo pipefail
+
+UV_VERSION="0.13.15"
+UV_SHA256="0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"
+UV_ARCHIVE="uv-x86_64-unknown-linux-gnu"
+UV_DIR="/usr/local/lib/dwemerdistro/uv/$UV_VERSION"
+UV_BIN="$UV_DIR/uv"
+
+if [ -x "$UV_BIN" ] && [ ! -L "$UV_BIN" ] && [ "$(stat -c '%u' "$UV_BIN")" = 0 ] &&
+   [ -z "$(find "$UV_BIN" -perm /022)" ]; then
+    echo "$UV_BIN"
+    exit 0
+fi
+if [ "${1:-}" = "--installed-only" ]; then
+    exit 1
+fi
+if [ "$(id -u)" -ne 0 ]; then
+    echo "uv $UV_VERSION is not installed. Run ddistro_uv as root, or update DwemerDistro." >&2
+    exit 1
+fi
+if [ "$(uname -m)" != "x86_64" ]; then
+    echo "uv for $(uname -m) is not pinned by DwemerDistro." >&2
+    exit 1
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error \
+    "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/$UV_ARCHIVE.tar.gz" -o "$work/uv.tar.gz"
+if ! printf '%s  %s\n' "$UV_SHA256" "$work/uv.tar.gz" | sha256sum --check --status -; then
+    echo "The uv $UV_VERSION download does not match its pinned checksum." >&2
+    exit 1
+fi
+tar -xzf "$work/uv.tar.gz" -C "$work" "$UV_ARCHIVE/uv"
+install -d -o root -g root -m 0755 /usr/local/lib/dwemerdistro/uv "$UV_DIR"
+install -o root -g root -m 0755 "$work/$UV_ARCHIVE/uv" "$UV_BIN.new"
+mv -f "$UV_BIN.new" "$UV_BIN"
+echo "$UV_BIN"
