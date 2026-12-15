@@ -4960,7 +4960,7 @@ COMPONENT_OPERATIONS = {
                   (None, 8020, "/home/dwemer/pocket-tts/.dwemerdistro-port")),
     "audiocpp": ("Pocket-TTS (GPU / audio.cpp)", "tts", "/home/dwemer/audio.cpp", "start.sh",
                  ("POCKETTTS_AUDIOCPP_PORT", 8086, "/home/dwemer/audio.cpp/server.json")),
-    "omnivoice": ("Multilingual OmniVoice TTS", "tts", "/home/dwemer/omnivoice-tts", "start-gpu.sh",
+    "omnivoice": ("Multilingual OmniVoice TTS", "tts", "/home/dwemer/omnivoice-tts", "start.sh",
                   ("OMNIVOICE_PORT", 8021, None)),
     "pipertts": ("Piper-TTS", "tts", "/home/dwemer/piper", "start.sh", ("PIPERTTS_PORT", 5000, None)),
     "parakeet": ("Parakeet STT", "stt", "/home/dwemer/parakeet-api-server", "start.sh", ("PARAKEET_PORT", 8022, None)),

@@ -451,14 +451,22 @@ if [ -f /home/dwemer/higgs-tts/.enabled ] && [ -x /home/dwemer/higgs-tts/service
     /home/dwemer/higgs-tts/service.sh start || echo 'Higgs startup failed; see /home/dwemer/higgs-tts/server.log'
 fi
 
-if [ -f "/home/dwemer/omnivoice-tts/start-gpu.sh" ]; then
+# OmniVoice installs from before its start.sh switch started without one; switch them on once.
+# Its conf.sh writes .disabled when the user turns startup off, so this never turns it back on.
+OMNIVOICE_DIR=/home/dwemer/omnivoice-tts
+if [ -d "$OMNIVOICE_DIR/venv" ] && [ -f "$OMNIVOICE_DIR/start-gpu.sh" ] && [ ! -e "$OMNIVOICE_DIR/start.sh" ] &&
+   [ ! -L "$OMNIVOICE_DIR/start.sh" ] && [ ! -e "$OMNIVOICE_DIR/.disabled" ]; then
+	runuser -u dwemer -- ln -s start-gpu.sh "$OMNIVOICE_DIR/start.sh"
+fi
+
+if [ -f "$OMNIVOICE_DIR/start.sh" ]; then
 	echo -ne  "Starting OmniVoice TTS "
-	su dwemer -c "/home/dwemer/omnivoice-tts/start-gpu.sh"
+	su dwemer -c "$OMNIVOICE_DIR/start.sh"
 	if ! check_port "$OMNIVOICE_PORT"; then
 		L_OMNIVOICE=1
 	fi
 else
-	echo "Skipping OmniVoice TTS (not installed)"
+	echo "Skipping OmniVoice TTS (not enabled)"
 	L_OMNIVOICE=1
 fi
 
