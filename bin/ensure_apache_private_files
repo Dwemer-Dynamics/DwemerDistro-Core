@@ -1,0 +1,82 @@
+#!/bin/bash
+# Keep private files under /var/www/html off every Apache port: Git metadata, server conf/ and log/
+# folders, database backups and the Dashboard's data folder, with no directory listings.
+# Apache's main configuration (port 8081) does not read .htaccess files, so these rules live in a
+# conf-enabled file that applies to every site. Rewritten on each run; Apache reloads only when it changed.
+# Usage: ensure_apache_private_files
+set -euo pipefail
+
+CONF_NAME=dwemerdistro-private-files
+CONF_PATH="/etc/apache2/conf-available/$CONF_NAME.conf"
+
+if [ "$(id -u)" != 0 ]; then exec sudo "$0" "$@"; fi
+if [ ! -d /etc/apache2/conf-available ] || ! command -v a2enconf >/dev/null; then
+    echo ">> Apache is not installed; skipped."
+    exit 0
+fi
+
+new_conf="$(mktemp)"
+previous="$(mktemp)"
+trap 'rm -f "$new_conf" "$previous"' EXIT
+cat > "$new_conf" <<'EOF'
+# Managed by DwemerDistro (ensure_apache_private_files); rewritten on every Core update.
+# Regex directory sections apply after every <Directory> section and .htaccess file, so their grants cannot reopen these paths.
+
+<Directory /var/www/html>
+	Options -Indexes
+	# .git, .gitignore, .gitattributes and similar files.
+	<FilesMatch "^\.git">
+		Require all denied
+	</FilesMatch>
+</Directory>
+
+# Git repositories at any depth.
+<DirectoryMatch "^/var/www/html/(.+/)?\.git(/|$)">
+	Require all denied
+</DirectoryMatch>
+
+# Each server's settings and logs. PHP reads them from disk; browsers and game plugins never fetch them.
+<DirectoryMatch "^/var/www/html/[^/]+/(conf|log|logs)(/|$)">
+	Require all denied
+</DirectoryMatch>
+
+# Database backups kept by the servers and the Dashboard.
+<DirectoryMatch "^/var/www/html/(.+/)?(databasebackups|manualbackup|db_backups)(/|$)">
+	Require all denied
+</DirectoryMatch>
+
+# Dashboard backups, backup settings and runtime files; read by PHP only.
+<DirectoryMatch "^/var/www/html/Dwemer-Dashboard/data(/|$)">
+	Require all denied
+</DirectoryMatch>
+EOF
+
+if [ -f "$CONF_PATH" ] && cmp -s "$new_conf" "$CONF_PATH" && [ -e "/etc/apache2/conf-enabled/$CONF_NAME.conf" ]; then
+    exit 0
+fi
+
+had_previous=0
+if [ -f "$CONF_PATH" ]; then
+    cp -p "$CONF_PATH" "$previous"
+    had_previous=1
+fi
+install -o root -g root -m 644 "$new_conf" "$CONF_PATH"
+a2enconf -q "$CONF_NAME" >/dev/null
+
+# Never leave Apache with a configuration it cannot load: put the previous state back instead.
+if ! apache2ctl -t >/dev/null 2>&1; then
+    if [ "$had_previous" -eq 1 ]; then
+        install -o root -g root -m 644 "$previous" "$CONF_PATH"
+    else
+        a2disconf -q "$CONF_NAME" >/dev/null || true
+        rm -f "$CONF_PATH"
+    fi
+    echo "Apache rejected the private file rules; the previous configuration was kept. Run apache2ctl -t for details." >&2
+    exit 1
+fi
+
+# Reload only the distro Apache, and only when it runs; the next start reads the new rules anyway.
+if service apache2 status >/dev/null 2>&1; then
+    service apache2 reload >/dev/null
+fi
+echo ">> Private web files are protected on every Apache port."
