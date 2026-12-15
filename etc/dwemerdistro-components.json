@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_version": "2026.12.14-3",
+  "catalog_version": "2026.12.15-1",
   "components": [
     {"id": "cuda", "aliases": [], "name": "CUDA", "role": "gpu_runtime", "listed": true,
      "installed": {"any": [{"which": "nvcc"}, {"exists": "/usr/bin/nvcc"}, {"exists": "/usr/local/cuda/bin/nvcc"}]}},
@@ -28,7 +28,7 @@
      "startup": {"all": [{"exists": "/home/dwemer/chatterbox/start.sh"}]}},
     {"id": "omnivoice", "aliases": [], "name": "Multilingual OmniVoice TTS", "role": "tts", "listed": true,
      "installed": {"exists": "/home/dwemer/omnivoice-tts/venv"},
-     "startup": {"all": [{"exists": "/home/dwemer/omnivoice-tts/start-gpu.sh"}]}},
+     "startup": {"all": [{"exists": "/home/dwemer/omnivoice-tts/start.sh"}]}},
     {"id": "xtts", "aliases": [], "name": "Dwemer Distro XTTS", "role": "tts", "listed": true,
      "installed": {"exists": "/home/dwemer/python-tts"},
      "startup": {"all": [{"exists": "/home/dwemer/xtts-api-server/start.sh"}]}},

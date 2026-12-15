@@ -45,7 +45,7 @@
     },
     "omnivoice": {
       "repo": "https://github.com/Dwemer-Dynamics/omnivoice-tts",
-      "commit": "d676604f4b5c713abce612d7cbd9dedca37eecbf",
+      "commit": "67d2ec5057330e2fec65bcc3b9703404986ba939",
       "root": "/home/dwemer/omnivoice-tts",
       "manifest_sha256": "eb9412537cbdf9c96f280a0653b6fdc7170de0d33f564c6543712851f75a21e9"
     }

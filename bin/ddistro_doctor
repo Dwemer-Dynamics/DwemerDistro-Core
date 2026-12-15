@@ -1132,7 +1132,7 @@ check_ports() {
     if [ -e /home/dwemer/xtts-api-server/start.sh ]; then
         check_local_tts_service "XTTS FastAPI" xtts "$XTTS_PORT" "$XTTS_PORT"
     fi
-    if [ -e /home/dwemer/omnivoice-tts/start-gpu.sh ]; then
+    if [ -e /home/dwemer/omnivoice-tts/start.sh ]; then
         check_port_report "OmniVoice TTS" "$OMNIVOICE_PORT" warn
     fi
     if [ -e /home/dwemer/parakeet-api-server/start.sh ]; then
