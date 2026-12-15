@@ -352,7 +352,7 @@ def check_served_paths(manifest, suffix=""):
     """A direct root always gets the project source denials, so nothing it serves may live there."""
     for label, path in [("dashboard_path", manifest["dashboard_path"]), ("health_path", manifest["health_path"])] + \
             [("assets." + k, v) for k, v in manifest["assets"].items()]:
-        if re.match(rf"^({PROJECT_SOURCE_DIRS})(/|$)", path) or re.search(rf"(^|/)({PROJECT_PRIVATE_FILES})$", path):
+        if re.match(rf"^(server/)?({PROJECT_SOURCE_DIRS})(/|$)", path) or re.search(rf"(^|/)({PROJECT_PRIVATE_FILES})$", path):
             raise ModError(f"Manifest {label} is in a folder or file a server_folder install never serves.{suffix}")
 
 
@@ -401,7 +401,7 @@ def parse_assets(assets):
     return clean
 
 
-def validate_tree(entries, manifest):
+def validate_tree(entries, manifest, manifest_path=MANIFEST_NAME):
     """Validate a `git ls-tree -r -z` listing (mode, type, path) before checkout.
 
     Symlinks, submodules, and tracked private config paths are rejected, so an
@@ -432,8 +432,8 @@ def validate_tree(entries, manifest):
     for key, path in manifest["assets"].items():
         if path not in paths:
             raise ModError(f"The repository does not contain the manifest assets.{key} file.")
-    if MANIFEST_NAME not in paths:
-        raise ModError(f"The repository does not contain {MANIFEST_NAME}.")
+    if manifest_path not in paths:
+        raise ModError(f"The repository does not contain {manifest_path}.")
     return paths
 
 
@@ -790,20 +790,33 @@ def discover_remote_refs(source, local_source):
 
 
 def read_commit_manifest(checkout, ref):
-    """Read and validate the manifest and tree from a commit, never from the worktree."""
+    """Read and validate the manifest and tree from a commit, never from the worktree.
+
+    A manifest under server/ has paths relative to server/. A release packages only server/;
+    a branch install checks out the whole repository, so its paths become server/<path>.
+    """
     prefix = ""
+    manifest_path = MANIFEST_NAME
     raw = git(["show", f"{ref}:{MANIFEST_NAME}"], cwd=checkout, check=False)
     if raw.returncode != 0:
         prefix = "server/"
         raw = git(["show", f"{ref}:{prefix}{MANIFEST_NAME}"], cwd=checkout,
                   message=f"The repository has no {MANIFEST_NAME} at its root or under server/.")
     manifest = parse_manifest(raw.stdout)
-    if prefix and (manifest["schema_version"] != 2 or manifest["distribution"]["server"].get("root", "").rstrip("/") != "server"):
+    if prefix and manifest["schema_version"] == 1:
+        manifest["dashboard_path"] = prefix + manifest["dashboard_path"]
+        manifest["health_path"] = prefix + manifest["health_path"]
+        manifest["setup"] = {key: prefix + value if key in ("config_template", "config_path", "migrate_script",
+                                                             "service_script") else value
+                             for key, value in manifest["setup"].items()}
+        manifest["assets"] = {key: prefix + path for key, path in manifest["assets"].items()}
+        manifest_path, prefix = prefix + MANIFEST_NAME, ""
+    elif prefix and manifest["distribution"]["server"].get("root", "").rstrip("/") != "server":
         raise ModError("A nested manifest must declare a release package rooted at server/.")
     tree_ref = f"{ref}:server" if prefix else ref
     tree = git(["ls-tree", "-r", "-z", "--full-tree", tree_ref], cwd=checkout,
                message="Could not list repository files.").stdout
-    paths = validate_tree(parse_ls_tree(tree), manifest)
+    paths = validate_tree(parse_ls_tree(tree), manifest, manifest_path)
     template = git(["show", f"{ref}:{prefix}{manifest['setup']['config_template']}"], cwd=checkout,
                    message="Could not read the config template.").stdout
     render_config(template, manifest["setup"], "x" * 48, database_name_for(manifest["id"]))
@@ -1184,16 +1197,16 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 # --protect-project (custom-mods/<id> only) or its own server-side rules.
 GIT_DENY_DIR = r"^/var/www/html/(ExampleServer|custom-mods/[^/]+)/(.+/)?\.git(/|$)"
 GIT_DENY_URL = r"^/+(ExampleServer|custom-mods/+[^/]+)/+(.*/)?\.git(/|$)"
-# Root-level folders and any-depth file names hidden for the known paths and opted-in projects.
+# Root-level (or server/) folders and any-depth file names hidden for the known paths and opted-in projects.
 PROJECT_SOURCE_DIRS = "client|ports|docs|config|lib|sql|scripts"
 PROJECT_PRIVATE_FILES = r"config\.json|\.env"
 
 
 def deny_rules(dir_roots, url_roots):
     """(source folder, project folder, URL) patterns for project roots given as regex alternatives."""
-    return (rf"^/var/www/html/({dir_roots})/({PROJECT_SOURCE_DIRS})(/|$)",
+    return (rf"^/var/www/html/({dir_roots})/(server/)?({PROJECT_SOURCE_DIRS})(/|$)",
             rf"^/var/www/html/({dir_roots})(/|$)",
-            rf"^/+({url_roots})/+(({PROJECT_SOURCE_DIRS})(/|$)|(.*/)?({PROJECT_PRIVATE_FILES})(/|$))")
+            rf"^/+({url_roots})/+((server/+)?({PROJECT_SOURCE_DIRS})(/|$)|(.*/)?({PROJECT_PRIVATE_FILES})(/|$))")
 
 
 SOURCE_DENY_DIR, PRIVATE_DENY_DIR, SOURCE_DENY_URL = deny_rules(
@@ -2091,7 +2104,7 @@ def route_problem(entry, server_folder):
     if not healthy:
         return f"{base}: {message}"
     config = entry["setup"]["config_path"]
-    for probe in [".git/HEAD"] + ([config] if re.match(rf"^({PROJECT_SOURCE_DIRS})/", config) else []):
+    for probe in [".git/HEAD"] + ([config] if re.match(rf"^(server/)?({PROJECT_SOURCE_DIRS})/", config) else []):
         code = http_status(f"{base}/{probe}")
         if code != 403:
             return f"{base}/{probe} answered HTTP {code}, not 403."
@@ -2207,7 +2220,7 @@ def require_clean_checkout(folder, entry):
 # Seconds an admin move waits for a graceful reload to be what answers; probes of a not-yet-existing root.
 RELOAD_TIMEOUT = 20
 RELOAD_CONFIRMATIONS = 3
-ROOT_PROBES = (".git/HEAD", "config/config.php", "lib/", "config.json")
+ROOT_PROBES = (".git/HEAD", "config/config.php", "lib/", "config.json", "server/config/config.php")
 
 
 def wait_for_root_grant(mod_id, name):

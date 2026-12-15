@@ -127,7 +127,8 @@ The same site file also denies, with explicit Apache rules and no `.htaccess`:
 - for the known KAGRENAC AI Mod Maker install paths, `/custom-mods/example-server`
   (launcher id), `/custom-mods/KagrenacServer` (manual folder) and `/ExampleServer` (legacy):
   the source-only folders `client/`, `ports/`, `docs/`, `config/`, `lib/`, `sql/` and
-  `scripts/` at the project root (with any config or build output inside them), and the
+  `scripts/` at the project root or under its `server/` folder (with any config or build
+  output inside them), and the
   files `config.json` and `.env` at any depth. Their other paths (root PHP API, `ui/`,
   assets, health) are served as before.
 
@@ -162,7 +163,7 @@ copy). Each opted-in id gets, on every listener as above, the same denials as th
 KAGRENAC paths:
 
 - the folders `client/`, `ports/`, `docs/`, `config/`, `lib/`, `sql/` and `scripts/` at the
-  project root, with everything inside them;
+  project root or under its `server/` folder, with everything inside them;
 - the files `config.json` and `.env` at any depth in the project.
 
 The project's other paths (root PHP API, UI, assets, health) are served as before, and
@@ -302,8 +303,8 @@ the same path.
 
 ## Repository manifest
 
-The repository must contain `dwemer-mod.json` at its root on its default branch. Unknown
-fields are rejected.
+The repository must contain `dwemer-mod.json` at its root on its default branch, or in
+`server/` for a client/server repository (below). Unknown fields are rejected.
 
 ```json
 {
@@ -348,6 +349,25 @@ an asset is not declared or its file is missing or a link. Manifests without `as
 work as before.
 
 The repository tree may not contain symbolic links, submodules, or `.git` paths.
+
+### Client/server repositories
+
+A repository can hold the game client in `client/` and the server in `server/`, with the
+manifest at `server/dwemer-mod.json`. Its paths (`dashboard_path`, `health_path`, `setup`
+files and `assets`) are relative to `server/`, as in a version 2 release.
+
+- A version 2 release installs only the `server/` package (see above).
+- A version 1 branch install checks out the whole repository, as for any branch install,
+  and reads each manifest path as `server/<path>`. The mod's URLs include it, for example
+  `http://127.0.0.1:<CUSTOM_MODS_PORT>/<server_folder>/server/health.php`.
+  `migrate_script` and `service_script` run from the repository root, so they should find
+  their files relative to themselves (PHP `__DIR__`, shell `$(dirname "$0")`).
+- The link, submodule and `.git` checks cover the whole repository, not only `server/`.
+- Protected projects and direct server folders also deny the source folders under
+  `server/`. Without that protection, `client/` and other source is served like any other
+  file in the checkout.
+- Update and switch refuse to move an install between the root and `server/` layouts,
+  because the private config path would change.
 
 ## Branches
 
