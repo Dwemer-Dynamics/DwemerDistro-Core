@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_version": "2026.12.15-1",
+  "catalog_version": "2026.12.15-2",
   "components": [
     {"id": "cuda", "aliases": [], "name": "CUDA", "role": "gpu_runtime", "listed": true,
      "installed": {"any": [{"which": "nvcc"}, {"exists": "/usr/bin/nvcc"}, {"exists": "/usr/local/cuda/bin/nvcc"}]}},
@@ -11,9 +11,9 @@
     {"id": "minime", "aliases": ["minime_t5"], "name": "Minime and TXT2VEC", "role": "embeddings", "listed": true,
      "installed": {"exists": "/home/dwemer/python-minime"},
      "startup": {"all": [{"exists": "/home/dwemer/minime-t5/start.sh"}]}},
-    {"id": "chimmcp", "aliases": ["chim_mcp"], "name": "CHIM-MCP", "role": "mcp", "listed": true,
+    {"id": "chimmcp", "aliases": ["chim_mcp"], "name": "CHIM-MCP", "role": "mcp", "listed": false,
      "installed": {"exists": "/home/dwemer/CHIM-MCP/dist/index.js"},
-     "startup": {"any": [{"exists": "/home/dwemer/CHIM-MCP/start.sh"}, {"exists": "/home/dwemer/chim-mcp-server/start.sh"}]}},
+     "startup": {"all": [{"exists": "/home/dwemer/.chim_mcp_autostart"}, {"exists": "/home/dwemer/CHIM-MCP/start.sh"}]}},
     {"id": "audiocpp", "aliases": ["pockettts_audiocpp"], "name": "Pocket-TTS (GPU / audio.cpp)", "role": "tts", "listed": true,
      "installed": {"any": [{"file": "/home/dwemer/audio.cpp/runtime/bin/audiocpp_server"}, {"file": "/home/dwemer/audio.cpp/build/bin/audiocpp_server"}]},
      "startup": {"all": [{"exists": "/home/dwemer/audio.cpp/start.sh"}]}},
