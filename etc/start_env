@@ -470,19 +470,17 @@ else
 	L_OMNIVOICE=1
 fi
 
-# Check if MCP is enabled (default: enabled if flag file missing)
-MCP_ENABLED=1
-if [ -f "/home/dwemer/.mcp_enabled" ]; then
-	MCP_ENABLED=$(cat /home/dwemer/.mcp_enabled 2>/dev/null || echo "1")
-fi
+# CHIM-MCP is retired: it starts only when the user opts in by hand with this file.
+# The .mcp_enabled flag that its old installer wrote no longer starts it.
+MCP_AUTOSTART=/home/dwemer/.chim_mcp_autostart
 
-if [ "$MCP_ENABLED" = "1" ] && [ -f "/home/dwemer/CHIM-MCP/start.sh" ]; then
+if [ -f "$MCP_AUTOSTART" ] && [ -f "/home/dwemer/CHIM-MCP/start.sh" ]; then
 	echo -ne  "Starting CHIM MCP Server "
 	su dwemer -c /home/dwemer/CHIM-MCP/start.sh
 	if ! check_port 3100; then
 		L_MCPSERVER=1
 	fi
-elif [ "$MCP_ENABLED" = "1" ] && [ -f "/home/dwemer/chim-mcp-server/start.sh" ]; then
+elif [ -f "$MCP_AUTOSTART" ] && [ -f "/home/dwemer/chim-mcp-server/start.sh" ]; then
 	# Backward compatibility for older installs.
 	echo -ne  "Starting CHIM MCP Server (legacy path) "
 	su dwemer -c /home/dwemer/chim-mcp-server/start.sh
@@ -490,10 +488,8 @@ elif [ "$MCP_ENABLED" = "1" ] && [ -f "/home/dwemer/chim-mcp-server/start.sh" ];
 		L_MCPSERVER=1
 	fi
 else
-	if [ "$MCP_ENABLED" != "1" ]; then
-		echo "Skipping CHIM MCP Server (disabled by user)"
-	else
-		echo "Skipping CHIM MCP Server (not enabled)"
+	if [ -f "/home/dwemer/CHIM-MCP/start.sh" ] || [ -f "/home/dwemer/chim-mcp-server/start.sh" ]; then
+		echo "Skipping CHIM MCP Server (retired; to start it anyway: touch $MCP_AUTOSTART)"
 	fi
 	L_MCPSERVER=1
 fi
