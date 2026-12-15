@@ -706,9 +706,12 @@ def install(component_id, requested_mode, quick=False):
     # conf.sh disables a start-script component by removing start.sh; an update leaves it disabled.
     # conf.sh disables a component by removing its mode's entry points (start.sh, or a link such as
     # LocalWhisper's config.yaml); an update leaves it disabled.
+    # .disabled (written by disable) keeps an install off only while nothing is linked, so a link made again by hand
+    # wins over a stale flag; it is the only record when there is no receipt yet, such as a taken-over install.
     ready_mode = manifest["modes"].get(ready.get("mode")) if ready else None
-    disabled = (bool(ready_mode) and not any(os.path.lexists(inside(root, name)) for name in mode_entry_points(ready_mode))
-                or os.path.lexists(inside(root, DISABLED_FLAG)))
+    linked = bool(ready_mode) and any(os.path.lexists(inside(root, name)) for name in mode_entry_points(ready_mode))
+    flagged = os.path.lexists(inside(root, DISABLED_FLAG))
+    disabled = (bool(ready_mode) and not linked) or (not ready_mode and flagged)
     detected = None if requested_mode else current_mode(manifest, root) or (ready or {}).get("mode")
     try:
         mode, channel = choose(manifest, requested_mode or detected, channels)
@@ -725,7 +728,7 @@ def install(component_id, requested_mode, quick=False):
             log(f"{component_id} is up to date ({mode}, {channel}).")
             return
         log(f"Switching {component_id} to {mode} mode; its {channel} environment already fits.")
-        was_running = stop_component(root, target)
+        was_running = False if disabled else stop_component(root, target)
         if not disabled:
             link_mode(root, manifest["modes"][mode])
         write_receipt(component_id, dict(ready, mode=mode, updated_at=now()))
@@ -754,18 +757,24 @@ def install(component_id, requested_mode, quick=False):
         old = target + ".old"
         if os.path.lexists(old):
             remove_tree(old)
-        if os.path.islink(target):
-            remove_tree(target)
-        elif os.path.lexists(target):
-            as_dwemer(["mv", target, old])
-        as_dwemer(["mv", staging, target])
-        staging = None
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
+        try:
+            if os.path.islink(target):
+                remove_tree(target)
+            elif os.path.lexists(target):
+                as_dwemer(["mv", target, old])
+            as_dwemer(["mv", staging, target])
+            staging = None
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGINT})
         if os.path.lexists(old):
             remove_tree(old)
         if disabled:
             log(f"{component_id} stays disabled; enable it in its configuration.")
         else:
             link_mode(root, manifest["modes"][mode])
+            if flagged:
+                os.remove(inside(root, DISABLED_FLAG))
         if manifest.get("port_file") and not os.path.lexists(inside(root, manifest["port_file"])):
             port = manifest["port"] if fresh else manifest["legacy_port"]
             as_dwemer(["/bin/sh", "-c", 'printf "%s\\n" "$1" > "$2"', "sh", str(port),
@@ -775,13 +784,13 @@ def install(component_id, requested_mode, quick=False):
         if was_running and not disabled:
             start_service(root)
     except BaseException as error:
-        if staging and os.path.lexists(staging):
-            remove_tree(staging)
         if previous:
             write_receipt(component_id, previous)
         else:
             write_receipt(component_id, {"schema_version": 1, "id": component_id, "state": "failed",
                                          "updated_at": now(), "error": str(error)[:500]})
+        if staging and os.path.lexists(staging):
+            remove_tree(staging)
         raise
     write_receipt(component_id, {
         "schema_version": 1, "id": component_id, "state": "ready", "updated_at": now(),
@@ -912,7 +921,7 @@ def modes(component_id):
     print(json.dumps({
         "id": component_id, "managed": True, "root": root, "installed": installed, "channels": channels,
         "recommended": recommended, "current": linked or (receipt.get("mode") if installed else None),
-        "enabled": linked is not None and not os.path.lexists(inside(root, DISABLED_FLAG)),
+        "enabled": linked is not None,
         "modes": [{"id": name, "variants": mode["variants"], "fits": bool(set(mode["variants"]) & set(channels)),
                    "gpu": any(channel != "cpu" for channel in mode["variants"])}
                   for name, mode in manifest["modes"].items()]}, indent=2))
@@ -1010,7 +1019,13 @@ def status(component_id=None):
 # ---------------------------------------------------------------- entry point
 
 
+def stop_requested(signum, frame):
+    """SIGTERM (the launcher's Stop) unwinds like Ctrl+C, so an install restores its previous receipt."""
+    raise KeyboardInterrupt
+
+
 def main(argv):
+    signal.signal(signal.SIGTERM, stop_requested)
     if len(argv) < 2 or argv[1] in ("-h", "--help"):
         print(__doc__.strip())
         return 0 if len(argv) >= 2 else 2
