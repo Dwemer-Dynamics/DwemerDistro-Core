@@ -138,11 +138,11 @@ class ManifestTests(unittest.TestCase):
             for url in [f"{root}/{d}/x" for d in ("client", "ports", "docs", "config", "lib", "sql", "scripts")] + [
                     f"{root}/docs", f"{root}/client/", f"{root}/ports/x/build/a.dll", f"{root}/config/config.php",
                     f"{root}/scripts/migrate.php", f"{root}/config.json", f"{root}/.env", f"{root}/ui/config.json",
-                    f"{root}/a/b/.env"]:
+                    f"{root}/a/b/.env", f"{root}/server/config/config.php", f"{root}/server/lib/x"]:
                 self.assertEqual(rules_deny(known, url), (True, True), url)
             for url in (f"{root}/health.php", f"{root}/ui/", f"{root}/ui/index.php", f"{root}/assets/icon.png",
                         f"{root}/clients.php", f"{root}/libs/x.js", f"{root}/config.json.php", f"{root}/.envrc",
-                        f"{root}/api/x.php"):
+                        f"{root}/api/x.php", f"{root}/server/health.php", f"{root}/server/ui/"):
                 self.assertEqual(rules_deny(known, url), (False, False), url)
         self.assertTrue(re.search(mod.SOURCE_DENY_URL, "//custom-mods//KagrenacServer//sql//x.sql"))
         served_urls = ["/custom-mods/any-mod/health.php", "/custom-mods/any-mod/client/x.php",
@@ -179,7 +179,7 @@ class ManifestTests(unittest.TestCase):
                                                                    "scripts")] + [
                 "/custom-mods/kag-two/config/config.php", "/custom-mods/kag-proj/config.json",
                 "/custom-mods/kag-proj/.env", "/custom-mods/kag-proj/client/config.json",
-                "/custom-mods/kag-proj/sub/.env"]:
+                "/custom-mods/kag-proj/sub/.env", "/custom-mods/kag-proj/server/sql/x.sql"]:
             self.assertEqual(denied(url), (True, True), url)
         self.assertTrue(re.search(url_pattern, "//custom-mods//kag-proj//lib//x.php"))
         for url in ("/custom-mods/kag-proj/health.php", "/custom-mods/kag-proj/ui/", "/custom-mods/kag-proj/api/x.php",
@@ -391,6 +391,43 @@ class TreeTests(unittest.TestCase):
     def test_requires_setup_files(self):
         with self.assertRaises(mod.ModError):
             mod.validate_tree([e for e in TREE if e[2] != "scripts/migrate.php"], self.manifest)
+
+    def test_branch_install_reads_a_server_manifest_from_the_whole_repository(self):
+        template = b"<?php\nreturn ['token' => 'CHANGE_ME_TOKEN', 'database' => 'example_ai_mod'];\n"
+        files = {"server/dwemer-mod.json": manifest(assets={"icon": "ui/icon.png"}).encode(),
+                 "server/config/config.example.php": template, "client/src/main.cpp": b""}
+        files.update({"server/" + p: b"" for p in ("health.php", "scripts/migrate.php", "ui/icon.png")})
+        modes = {}
+
+        def fake_git(args, cwd=None, check=True, message=""):
+            if args[0] == "show":
+                path = args[1].split(":", 1)[1]
+                if path not in files:
+                    if check:
+                        raise mod.ModError(message)
+                    return types.SimpleNamespace(returncode=128, stdout=b"")
+                return types.SimpleNamespace(returncode=0, stdout=files[path])
+            if args[0] == "ls-tree":
+                prefix = "server/" if args[-1].endswith(":server") else ""
+                return types.SimpleNamespace(stdout=b"".join(
+                    f"{modes.get(p, '100644')} blob abc\t{p[len(prefix):]}\0".encode()
+                    for p in files if p.startswith(prefix)))
+            return types.SimpleNamespace(stdout=b"a" * 40)
+
+        saved = mod.git
+        mod.git = fake_git
+        try:
+            parsed = mod.read_commit_manifest("/checkout", "HEAD")[0]
+            self.assertEqual((parsed["dashboard_path"], parsed["health_path"], parsed["assets"]),
+                             ("server/ui/", "server/health.php", {"icon": "server/ui/icon.png"}))
+            self.assertEqual(parsed["setup"]["config_path"], "server/config/config.php")
+            self.assertEqual(parsed["setup"]["migrate_script"], "server/scripts/migrate.php")
+            # The whole checkout lands on disk, so a link outside server/ is refused too.
+            modes["client/src/main.cpp"] = "120000"
+            with self.assertRaises(mod.ModError):
+                mod.read_commit_manifest("/checkout", "HEAD")
+        finally:
+            mod.git = saved
 
     def test_parse_ls_tree(self):
         raw = b"100644 blob abc\thealth.php\x00120000 blob def\tui/link\x00"
@@ -1074,7 +1111,7 @@ class RegistryLifecycleTests(unittest.TestCase):
             with open(site) as handle:
                 text = handle.read()
             self.assertEqual(text, mod.web_site_text(19000, ["kag-proj"]))
-            self.assertIn(r"(custom-mods/(kag\-proj))/(client|", text)
+            self.assertIn(r"(custom-mods/(kag\-proj))/(server/)?(client|", text)
             self.assertEqual(mod.read_protected_projects(), ["kag-proj"])
         finally:
             for name, value in saved.items():
