@@ -421,6 +421,12 @@ if ! /usr/local/bin/ensure_pgadmin 7<&-; then
 "
 fi
 
+# Fresh and existing installs get the same rules; a rejected change keeps the previous Apache configuration.
+print_step "Protecting private web files"
+if ! /usr/local/bin/ensure_apache_private_files 7<&-; then
+    printf "${YELLOW}[WARNING] Private web file protection was not applied. Run apache2ctl -t, fix the reported error, then retry Update Distro.${NC}\n"
+fi
+
 # Existing and fresh users receive the same hash-verified runtime, without account sign-in.
 # An interrupted download can be retried; no user data or provider credentials are replaced.
 CURRENT_STEP="installing the Assistant runtime"
