@@ -3,6 +3,8 @@
 
   ddistro_component install|update|repair <id> [--mode MODE]   (root)
   ddistro_component uninstall <id> [--remove-data]             (root)
+  ddistro_component enable|disable <id>                        (root; disable also stops it)
+  ddistro_component modes <id>                                 (any user; JSON)
   ddistro_component status [<id>]                              (any user; JSON)
   ddistro_component supports <id> | managed <id>               (any user; exit status)
   ddistro_component keeps <id>                                 (any user; the data folders uninstall keeps)
@@ -23,6 +25,8 @@ one and replaces it only after the smoke test passes, so a failed install or upd
 previous install working. Nothing asks for input; the launcher passes the mode. Without --mode, an
 update keeps the mode the component's links select (conf.sh changes them), then the receipt's mode;
 when only the mode changed and the venv still fits, it relinks without rebuilding.
+disable removes the mode's links and writes .disabled in the component folder, so updates keep it off
+until enable relinks the receipt's mode.
 
 Venv files are hardlinks into dwemer's shared uv cache. A post_install step must therefore replace
 any file it changes (write a new file, then rename it over the old one) and never edit one in
@@ -53,6 +57,7 @@ HOME = "/home/dwemer"
 WEB_ROOT = "/var/www/html"
 MANIFEST_NAME = "ddistro-component.json"
 MAX_JSON_BYTES = 65536
+DISABLED_FLAG = ".disabled"
 
 ID = re.compile(r"^[a-z][a-z0-9_]{1,31}\Z")
 COMMIT = re.compile(r"^[0-9a-f]{40}\Z")
@@ -702,7 +707,8 @@ def install(component_id, requested_mode, quick=False):
     # conf.sh disables a component by removing its mode's entry points (start.sh, or a link such as
     # LocalWhisper's config.yaml); an update leaves it disabled.
     ready_mode = manifest["modes"].get(ready.get("mode")) if ready else None
-    disabled = bool(ready_mode) and not any(os.path.lexists(inside(root, name)) for name in mode_entry_points(ready_mode))
+    disabled = (bool(ready_mode) and not any(os.path.lexists(inside(root, name)) for name in mode_entry_points(ready_mode))
+                or os.path.lexists(inside(root, DISABLED_FLAG)))
     detected = None if requested_mode else current_mode(manifest, root) or (ready or {}).get("mode")
     try:
         mode, channel = choose(manifest, requested_mode or detected, channels)
@@ -720,9 +726,10 @@ def install(component_id, requested_mode, quick=False):
             return
         log(f"Switching {component_id} to {mode} mode; its {channel} environment already fits.")
         was_running = stop_component(root, target)
-        link_mode(root, manifest["modes"][mode])
+        if not disabled:
+            link_mode(root, manifest["modes"][mode])
         write_receipt(component_id, dict(ready, mode=mode, updated_at=now()))
-        if was_running:
+        if was_running and not disabled:
             start_service(root)
         log(f"{component_id} is installed ({mode}, {channel}).")
         return
@@ -830,6 +837,87 @@ def uninstall(component_id, remove_data):
     log(f"{component_id} is uninstalled.")
 
 
+def installed_manifest(component_id, root):
+    """The manifest of the installed checkout, schema-checked; its commit may be older than the pin."""
+    try:
+        with open(os.path.join(root, MANIFEST_NAME), "rb") as handle:
+            return validate_manifest(parse_json(handle.read(MAX_JSON_BYTES + 1), MANIFEST_NAME), component_id)
+    except OSError:
+        fail(f"{component_id} has no readable {MANIFEST_NAME}; install it again.")
+
+
+def set_enabled(component_id, enabled):
+    """Turn a ready component's DwemerDistro startup on (relink its mode, start it) or off (stop it, unlink it)."""
+    entry = source(component_id)
+    receipt = read_receipt(component_id)
+    if not receipt or receipt["state"] != "ready":
+        fail(f"{component_id} is not installed.")
+    root = entry["root"]
+    manifest = installed_manifest(component_id, root)
+    venv = receipt.get("venv") or venv_path(manifest, root)
+    flag = inside(root, DISABLED_FLAG)
+    if enabled:
+        mode = receipt.get("mode")
+        if mode not in manifest["modes"]:
+            mode = choose(manifest, None, available_channels(gpu_info()))[0]
+        if os.path.lexists(flag):
+            os.remove(flag)
+        link_mode(root, manifest["modes"][mode])
+        if not component_pids(root, venv):
+            start_service(root)
+        log(f"{component_id} starts with DwemerDistro ({mode}).")
+        return
+    stop_component(root, venv)
+    for mode in manifest["modes"].values():
+        for name in mode_entry_points(mode):
+            if os.path.islink(inside(root, name)):
+                os.remove(inside(root, name))
+    as_dwemer(["touch", flag])
+    log(f"{component_id} is stopped and does not start with DwemerDistro.")
+
+
+def display_manifest(component_id, entry):
+    """The pinned manifest without changing anything: the checkout's copy when it is the pinned one, else downloaded
+    at the pinned commit. Either way it must match the pinned SHA-256."""
+    try:
+        with open(os.path.join(entry["root"], MANIFEST_NAME), "rb") as handle:
+            return checked_manifest(handle.read(MAX_JSON_BYTES + 1), entry, component_id)
+    except (OSError, ComponentError):
+        pass
+    url = f"https://raw.githubusercontent.com/{entry['repo'].removeprefix('https://github.com/')}/{entry['commit']}/{MANIFEST_NAME}"
+    try:
+        with urllib.request.urlopen(url, timeout=20) as response:
+            raw = response.read(MAX_JSON_BYTES + 1)
+    except OSError as error:
+        fail(f"The {component_id} manifest could not be downloaded ({error}).")
+    return checked_manifest(raw, entry, component_id)
+
+
+def modes(component_id):
+    """Print the modes an installer can offer: which fit this machine, the recommended one, and the current state."""
+    entry = sources().get(component_id)
+    if entry is None:
+        print(json.dumps({"id": component_id, "managed": False}))
+        return
+    manifest = display_manifest(component_id, entry)
+    channels = available_channels(gpu_info())
+    receipt = read_receipt(component_id)
+    installed = bool(receipt and receipt["state"] == "ready")
+    root = entry["root"]
+    linked = current_mode(manifest, root) if installed else None
+    try:
+        recommended = choose(manifest, None, channels)[0]
+    except ComponentError:
+        recommended = None
+    print(json.dumps({
+        "id": component_id, "managed": True, "root": root, "installed": installed, "channels": channels,
+        "recommended": recommended, "current": linked or (receipt.get("mode") if installed else None),
+        "enabled": linked is not None and not os.path.lexists(inside(root, DISABLED_FLAG)),
+        "modes": [{"id": name, "variants": mode["variants"], "fits": bool(set(mode["variants"]) & set(channels)),
+                   "gpu": any(channel != "cpu" for channel in mode["variants"])}
+                  for name, mode in manifest["modes"].items()]}, indent=2))
+
+
 # ---------------------------------------------------------------- status
 
 
@@ -935,13 +1023,18 @@ def main(argv):
             fail("Usage: ddistro_component keeps <id>")
         print(", ".join(keeps(args[0])))
         return 0
+    if command == "modes":
+        if len(args) != 1 or not ID.match(args[0]):
+            fail("Usage: ddistro_component modes <id>")
+        modes(args[0])
+        return 0
     if command in ("supports", "managed"):
         if len(args) != 1:
             fail(f"Usage: ddistro_component {command} <id>")
         if command == "supports":
             return 0 if args[0] in sources() else 1
         return 0 if args[0] in sources() and read_receipt(args[0]) is not None else 1
-    if command not in ("install", "update", "repair", "uninstall"):
+    if command not in ("install", "update", "repair", "uninstall", "enable", "disable"):
         fail(f"Unknown command {command}.")
     if os.geteuid() != 0:
         fail(f"ddistro_component {command} must run as root.")
@@ -958,6 +1051,10 @@ def main(argv):
             if options not in ([], ["--remove-data"]):
                 fail("Usage: ddistro_component uninstall <id> [--remove-data]")
             uninstall(component_id, options == ["--remove-data"])
+        elif command in ("enable", "disable"):
+            if options:
+                fail(f"Usage: ddistro_component {command} <id>")
+            set_enabled(component_id, command == "enable")
         else:
             mode = None
             if options:
