@@ -15,6 +15,7 @@ CHATTERBOX_DEDICATED_PORT=8023
 POCKETTTS_LEGACY_PORT=8020
 POCKETTTS_DEDICATED_PORT=8024
 POCKETTTS_AUDIOCPP_PORT=8086
+ACESTEP_PORT=8026
 POSTGRES_PORT=5432
 HERIKA_DB_USER="dwemer"
 HERIKA_DB_PASSWORD="dwemer"
@@ -1137,6 +1138,9 @@ check_ports() {
     fi
     if [ -e /home/dwemer/parakeet-api-server/start.sh ]; then
         check_port_report "Parakeet STT" "$PARAKEET_PORT" warn
+    fi
+    if [ -e /home/dwemer/ace-step/start.sh ]; then
+        check_port_report "ACE-Step music" "$ACESTEP_PORT" warn
     fi
     if [ -e /home/dwemer/chatterbox/start.sh ] \
         || [ -e /home/dwemer/chatterbox/start-gpu.sh ] \

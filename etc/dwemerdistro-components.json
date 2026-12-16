@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "catalog_version": "2026.12.15-2",
+  "catalog_version": "2026.12.16-1",
   "components": [
     {"id": "cuda", "aliases": [], "name": "CUDA", "role": "gpu_runtime", "listed": true,
      "installed": {"any": [{"which": "nvcc"}, {"exists": "/usr/bin/nvcc"}, {"exists": "/usr/local/cuda/bin/nvcc"}]}},
@@ -38,6 +38,9 @@
     {"id": "parakeet", "aliases": [], "name": "Parakeet STT", "role": "stt", "listed": true,
      "installed": {"exists": "/home/dwemer/parakeet-api-server/venv"},
      "startup": {"all": [{"exists": "/home/dwemer/parakeet-api-server/start.sh"}]}},
+    {"id": "acestep", "aliases": [], "name": "ACE-Step music", "role": "music", "listed": true,
+     "installed": {"exists": "/home/dwemer/ace-step/venv"},
+     "startup": {"all": [{"exists": "/home/dwemer/ace-step/start.sh"}]}},
     {"id": "localwhisper", "aliases": [], "name": "LocalWhisper", "role": "stt", "listed": true,
      "installed": {"exists": "/home/dwemer/python-stt"},
      "startup": {"all": [{"exists": "/home/dwemer/remote-faster-whisper/start.sh"}]}},

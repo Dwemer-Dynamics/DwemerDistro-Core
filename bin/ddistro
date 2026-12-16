@@ -2700,7 +2700,7 @@ CATALOG_MAX_SEGMENTS = 10
 CATALOG_GLOB_SCAN = 256  # directory entries examined for the one glob segment
 CATALOG_LINK_HOPS = 8
 CATALOG_ROOTS = ("/home/dwemer/", "/var/www/html/", "/usr/")
-CATALOG_ROLES = ("llm", "embeddings", "tts", "stt", "mcp", "dashboard", "gpu_runtime", "runtime")
+CATALOG_ROLES = ("llm", "embeddings", "tts", "stt", "music", "mcp", "dashboard", "gpu_runtime", "runtime")
 CATALOG_LEAVES = ("exists", "file", "dir", "glob", "which")
 CATALOG_STATES = ("present", "absent", "unknown")
 CATALOG_UNKNOWN = ("unreadable", "unsafe", "unsafe_redirect", "redirect_limit", "scan_limit")
@@ -3263,6 +3263,7 @@ HEALTH_COMPONENT_PORTS = {
     "xtts": ("XTTS_PORT", 8020, None),
     "omnivoice": ("OMNIVOICE_PORT", 8021, None),
     "parakeet": ("PARAKEET_PORT", 8022, None),
+    "acestep": ("ACESTEP_PORT", 8026, None),
     "chatterbox": (None, 8020, "/home/dwemer/chatterbox/.dwemerdistro-port"),
     "pocket_tts": (None, 8020, "/home/dwemer/pocket-tts/.dwemerdistro-port"),
     "pockettts_audiocpp": ("POCKETTTS_AUDIOCPP_PORT", 8086, None),
@@ -4947,7 +4948,7 @@ OPERATION_VERB = re.compile(r"^[a-z][a-z-]{0,15}\Z")
 OPERATION_BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}\Z")
 OPERATION_COMMIT = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 OPERATION_HELPER_BYTES = 4 * 1024 * 1024
-# Shipped TTS/STT components: catalog id -> (label, role, folder, start script in that folder, port). The port is
+# Shipped TTS/STT and music components: catalog id -> (label, role, folder, start script in that folder, port). The port is
 # (services.conf key or None, default, dwemer-owned port file or None); a .json port file is a JSON config whose "port"
 # is used. start runs exactly `runuser -u dwemer -- /bin/bash <folder>/<script>`, the script start_env runs as dwemer;
 # stop signals only dwemer-owned processes listening on that port whose working folder is the component folder, and
@@ -4966,6 +4967,7 @@ COMPONENT_OPERATIONS = {
     "parakeet": ("Parakeet STT", "stt", "/home/dwemer/parakeet-api-server", "start.sh", ("PARAKEET_PORT", 8022, None)),
     "localwhisper": ("LocalWhisper", "stt", "/home/dwemer/remote-faster-whisper", "start.sh",
                      ("LOCALWHISPER_PORT", 9876, None)),
+    "acestep": ("ACE-Step music", "music", "/home/dwemer/ace-step", "start.sh", ("ACESTEP_PORT", 8026, None)),
 }
 # TTS/STT components in the catalog without a safe code-owned start and stop; listed by operations targets.
 COMPONENT_UNSUPPORTED = {
@@ -5133,7 +5135,7 @@ def component_state(component_id):
 
 def component_impact(component_id):
     label, role = COMPONENT_OPERATIONS[component_id][:2]
-    uses = "NPC voices (TTS)" if role == "tts" else "speech input (STT)"
+    uses = {"tts": "NPC voices (TTS)", "stt": "speech input (STT)", "music": "bard songs"}[role]
     return (f"{uses} that use {label} are unavailable until it runs again. Loading its model can take a minute or "
             "more; no other component, server or database is touched.")
 

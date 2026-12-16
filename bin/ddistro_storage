@@ -54,6 +54,8 @@ report_storage() {
         "$(measure_paths "$DWEMER_HOME/CHIM-MCP")" "$DWEMER_HOME"
     printf 'component\tparakeet\t%s\t%s/parakeet-api-server\n' \
         "$(measure_paths "$DWEMER_HOME/parakeet-api-server")" "$DWEMER_HOME"
+    printf 'component\tacestep\t%s\t%s/ace-step\n' \
+        "$(measure_paths "$DWEMER_HOME/ace-step")" "$DWEMER_HOME"
     printf 'component\tchatterbox\t%s\t%s/chatterbox\n' \
         "$(measure_paths "$DWEMER_HOME/chatterbox")" "$DWEMER_HOME"
     printf 'component\tomnivoice\t%s\t%s/omnivoice-tts\n' \

@@ -83,6 +83,7 @@ CHATTERBOX_DEDICATED_PORT="${CHATTERBOX_DEDICATED_PORT:-8023}"
 POCKETTTS_LEGACY_PORT="${POCKETTTS_LEGACY_PORT:-8020}"
 POCKETTTS_DEDICATED_PORT="${POCKETTTS_DEDICATED_PORT:-8024}"
 POCKETTTS_AUDIOCPP_PORT="${POCKETTTS_AUDIOCPP_PORT:-8086}"
+ACESTEP_PORT="${ACESTEP_PORT:-8026}"
 
 read_tts_service_port() {
     local port_file="$1"
@@ -360,6 +361,22 @@ else
 	L_PARAKEET=1
 fi
 
+if [ -f /home/dwemer/ace-step/start.sh ];then
+	echo -ne  "Starting ACE-Step music "
+	su dwemer -c /home/dwemer/ace-step/start.sh
+	if ! check_port "$ACESTEP_PORT"; then
+		L_ACESTEP=1
+		echo "ACE-Step did not become ready; local music generation is unavailable."
+		if [ -r /home/dwemer/ace-step/log.txt ]; then
+			echo "Last ACE-Step log lines:"
+			tail -n 12 /home/dwemer/ace-step/log.txt | sed 's/^/  /'
+		fi
+	fi
+else
+	echo "Skipping ACE-Step music (not enabled)"
+	L_ACESTEP=1
+fi
+
 if [ -f /home/dwemer/chatterbox/start.sh ];then
 	echo -ne  "Starting Chatterbox"
 	su dwemer -c /home/dwemer/chatterbox/start.sh
@@ -583,6 +600,10 @@ fi
 
 if [ -z "$L_PARAKEET" ]; then
 	echo Parakeet API: http://$ipaddress:$PARAKEET_PORT
+fi
+
+if [ -z "$L_ACESTEP" ]; then
+	echo ACE-Step music API: http://$ipaddress:$ACESTEP_PORT
 fi
 
 if [ -z "$L_CHATTERBOX" ]; then
