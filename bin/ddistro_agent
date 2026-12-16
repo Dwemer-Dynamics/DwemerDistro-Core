@@ -136,9 +136,9 @@ MAX_TRACKED_REQUESTS = 1024
 # each tool call to this broker, which answers it through the same handlers as a Codex item/tool/call. The revision
 # is read by ddistro capabilities from this file and ddistro_api; raise it only when both honor the new contract.
 EXTERNAL_ENGINE_REVISION = 2
-# claude: the Launcher runs the loop and relays tool calls. openrouter: this broker runs the loop itself (see
+# claude and antigravity: the Launcher runs the loop and relays tool calls. openrouter: this broker runs the loop itself (see
 # OpenRouterTurn); the Launcher only starts turns, stops them and reads history.
-EXTERNAL_ENGINES = ("claude", "openrouter")
+EXTERNAL_ENGINES = ("claude", "antigravity", "openrouter")
 # Named so a stored entry or a negotiation for it fails as "not available" rather than as unknown; none now.
 EXTERNAL_RESERVED_ENGINES = ()
 EXTERNAL_THREADS_SUFFIX = ".external.json"

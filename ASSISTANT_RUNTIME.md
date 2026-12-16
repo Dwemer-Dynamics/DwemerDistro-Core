@@ -785,7 +785,8 @@ a static fact that adds no command and opens no database.
 
 ### External engine
 
-A trusted Launcher can run the model loop itself (`claude`: the user's own signed-in Claude Code on Windows) and send
+A trusted Launcher can run the model loop itself (`claude`: the user's own signed-in Claude Code on Windows; `antigravity`: the user's own
+signed-in Antigravity CLI on Windows, over its Agent Client Protocol mode) and send
 each tool call to the broker, or let the broker run it (`openrouter`, see "OpenRouter engine"). The calls end in the same handlers as a Codex `item/tool/call`, so argument
 validation, budgets, proposals and digests, grants, the destructive backstop, journals, redaction, job supervision
 and thread ownership are unchanged. Core holds no Claude code, account or key. Attestation is unchanged too: the
@@ -793,7 +794,7 @@ session still needs a passing probe and still starts the pinned App Server, whic
 (no model call). One idle App Server process per session is the cost of leaving the worker lifecycle unchanged; it
 is not measured here.
 
-Negotiation: `initialize` with `experimentalApi: true` and `capabilities.ddistroEngine` `"claude"` or `"openrouter"`,
+Negotiation: `initialize` with `experimentalApi: true` and `capabilities.ddistroEngine` `"claude"`, `"antigravity"` or `"openrouter"`,
 launcher clients only. The broker removes the field before Codex sees it. Any other value is refused, as is the
 field without `experimentalApi`. An older client never sends it and sees no
 change. In such a session, `thread/start`, `thread/resume` and `turn/start` are refused (`-32601`), so one session

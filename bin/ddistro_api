@@ -93,11 +93,14 @@ CALLBACK_REPLY = 256 * 1024
 # A web request may queue longer than a game chat one: the client shows that it waits.
 WEB_QUEUE_WAIT = 600
 QUEUE_WAIT = 120
-# The Launcher's engine choice for web clients (POST /v1/launcher/engine). Claude runs only inside the Launcher.
-ENGINES = ("codex", "openrouter", "claude")
+# The Launcher's engine choice for web clients (POST /v1/launcher/engine). Claude and Antigravity run only inside the
+# Launcher.
+ENGINES = ("codex", "openrouter", "claude", "antigravity")
 ENGINE_MESSAGES = {
     "claude": "The DwemerDistro assistant is set to Claude, which runs only inside the DwemerDistro Launcher. Open "
               "the Launcher's assistant and choose ChatGPT or OpenRouter to use it from here.",
+    "antigravity": "The DwemerDistro assistant is set to Antigravity, which runs only inside the DwemerDistro Launcher. "
+                   "Open the Launcher's assistant and choose ChatGPT or OpenRouter to use it from here.",
     "openrouter": "The DwemerDistro assistant is set to OpenRouter, but no OpenRouter key or model is chosen. Open "
                   "the Launcher's assistant, choose OpenRouter and select a key.",
 }
@@ -556,7 +559,7 @@ class App:
         try:
             preference = self.engine_preference() if web else {"engine": "codex"}
             engine = preference["engine"]
-            if web and (engine == "claude" or engine == "openrouter" and not (
+            if web and (engine in ("claude", "antigravity") or engine == "openrouter" and not (
                     preference.get("model") and preference.get("keyId"))):
                 # A clear answer instead of a model run the user cannot see or fix from the app.
                 self.store.write("UPDATE requests SET state='failed', answer=? WHERE id=? AND state='queued'",

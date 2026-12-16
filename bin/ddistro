@@ -572,11 +572,11 @@ def cmd_capabilities(opts, ctx):
                      "live_run": live_run,
                      # ddistro_run operation service (capability live_service, with live_run_auto); see live_run.service.
                      "live_service": live_run,
-                     # A trusted Launcher runs the model loop (Claude Code) and relays tool calls, or Core runs it (OpenRouter); the
+                     # A trusted Launcher runs the model loop (Claude Code or Antigravity CLI) and relays tool calls, or Core runs it (OpenRouter); the
                      # installed agent and API both carry this revision. See assistant_external_engine.
                      "assistant_external_engine": external_engine},
         "assistant_external_engine": {"available": external_engine, "reason": external_engine_reason,
-                                      "revision": EXTERNAL_ENGINE_REVISION, "engines": ["claude", "openrouter"],
+                                      "revision": EXTERNAL_ENGINE_REVISION, "engines": ["claude", "antigravity", "openrouter"],
                                       "reserved_engines": [],
                                       "requires": ["features.assistant_foundations", "ddistro_agent revision",
                                                    "ddistro_api revision"],
