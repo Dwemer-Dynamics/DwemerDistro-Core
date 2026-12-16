@@ -128,7 +128,7 @@ means the write may have completed: reload, never retry. Clearing a reference ne
 CHIM 4 resolves at dispatch only with `DistroSharedKeys::resolveChim($keyId, $provider, $kind, $savedUrl)`,
 with the same exact provider, capability and origin rules; `resolve()` keeps its existing semantics and
 never accepts `itt` or `music`. Music dispatch accepts `sunoapi` (SunoAPI.org at `apibox.erweima.ai`),
-`fal` (at `fal.run`), `ace_step` (an explicit HTTPS or loopback origin) and existing `elevenlabs` voice keys.
+`fal` (at `fal.run`) and existing `elevenlabs` voice keys. Local ACE-Step servers need no key.
 The installer extends the verified bundle in staging and checks the provider catalog version on upgrades.
 When updating the bundle pin, recheck the manager, installer SQL and both database snapshots together.
 Opening Global API Keys runs full setup. A runtime-only update keeps an existing matching bundle

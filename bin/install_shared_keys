@@ -45,7 +45,7 @@ def sql(database, statement, port):
 
 
 # Extend only the verified bundle in the staging directory. Revisit both checks when changing the pin.
-MUSIC_PROVIDERS = {'sunoapi': 'https://apibox.erweima.ai:443', 'fal': 'https://fal.run:443', 'ace_step': None}
+MUSIC_PROVIDERS = {'sunoapi': 'https://apibox.erweima.ai:443', 'fal': 'https://fal.run:443'}
 CATALOG_VERSION = hashlib.sha256(json.dumps(MUSIC_PROVIDERS, sort_keys=True).encode()).hexdigest()
 
 
@@ -62,17 +62,14 @@ def add_music_providers(stage, digest):
         rows += f"        '{name}' => ['kind' => 'music', 'origin' => {value}],\n"
         if origin:
             checks += f" (provider='{name}' AND origin='{origin}') OR"
-    # ACE-Step uses the existing custom-origin rule (HTTPS or loopback HTTP).
     anchor = 'public const PROVIDERS = [\n'
     manager.write_text(manager.read_text().replace(anchor, anchor + rows))
     providers = ','.join(map(repr, MUSIC_PROVIDERS))
     allowed = 'ADD CONSTRAINT api_keys_provider_check CHECK (provider IN ('
     bound = 'ADD CONSTRAINT api_keys_provider_origin CHECK ('
-    custom = 'OR (provider IN ('
     schema.write_text(schema.read_text()
                       .replace(allowed, allowed + providers + ',')
-                      .replace(bound, bound + checks + ' ')
-                      .replace(custom, custom + "'ace_step',"))
+                      .replace(bound, bound + checks + ' '))
 
     # RuntimeSchema compares these two constraints against each supported database's catalog.
     names = ''.join(f"'{name}'::character varying::text, " for name in MUSIC_PROVIDERS)
@@ -86,8 +83,7 @@ def add_music_providers(stage, digest):
             if rule['name'] == 'api_keys_provider_check':
                 rule['definition'] = definition.replace('ARRAY[', 'ARRAY[' + names)
             elif rule['name'] == 'api_keys_provider_origin':
-                rule['definition'] = (definition.replace('CHECK (', 'CHECK (' + origins)
-                                      .replace('ARRAY[', "ARRAY['ace_step'::character varying::text, "))
+                rule['definition'] = definition.replace('CHECK (', 'CHECK (' + origins)
         snapshot.write_text(json.dumps(data, indent=4) + '\n')
 
 
@@ -221,7 +217,10 @@ def ensure_store(port, environment):
             os.chmod(key, 0o640)
             os.chown(key, 0, grp.getgrnam('dwemer-keys').gr_gid)
             output.write(secrets.token_bytes(32))
+    # ACE-Step keys are no longer a provider; the narrower provider check below would reject a saved one.
     sql(database, 'BEGIN; SET LOCAL lock_timeout=2000; SET LOCAL statement_timeout=10000;\n'
+        "DO $$ BEGIN IF to_regclass('public.api_keys') IS NOT NULL THEN "
+        "DELETE FROM public.api_keys WHERE provider = 'ace_step'; END IF; END $$;\n"
         + (RUNTIME / 'schema.sql').read_text() + '\nCOMMIT;', port)
     runtime_role = environment.get('CHIM_SHARED_DB_USER', '')
     if not runtime_role.replace('_', '').isalnum() or len(runtime_role) > 63:
