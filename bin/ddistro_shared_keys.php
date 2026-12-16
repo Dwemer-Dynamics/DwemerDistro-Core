@@ -360,7 +360,7 @@ final class DistroSharedKeys {
     private static function chimAuthorize(ApiKeyManager $keys, string $keyId, string $provider, string $kind, string $origin): array {
         $capable = match ($kind) {
             'stt' => in_array($provider, self::STT_PROVIDERS, true),
-            'music' => in_array($provider, ['sunoapi', 'fal', 'ace_step', 'elevenlabs'], true),
+            'music' => in_array($provider, ['sunoapi', 'fal', 'elevenlabs'], true),
             'itt' => in_array($provider, self::ITT_PROVIDERS, true),
             'llm', 'tts' => (ApiKeyManager::PROVIDERS[$provider]['kind'] ?? null) === $kind,
             default => false,
