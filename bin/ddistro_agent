@@ -272,7 +272,7 @@ def load_products(reserved):
 TOOL_LOG_SOURCES = ("apache", "postgres", "chim4")
 # The readable component roots, fixed in code; product roots come from the registry.
 EXPLORE_COMPONENTS = ("minime", "chimmcp", "audiocpp", "pockettts", "higgs", "chatterbox", "omnivoice", "xtts",
-                      "pipertts", "parakeet", "localwhisper", "text2vec", "llamacpp", "melotts", "mimic3", "dashboard")
+                      "pipertts", "parakeet", "acestep", "localwhisper", "text2vec", "llamacpp", "melotts", "mimic3", "dashboard")
 REGISTRY_PRODUCTS, REGISTRY_ERROR = load_products(TOOL_LOG_SOURCES + EXPLORE_COMPONENTS)
 # The only status/logs/health/models/update_check targets; components are reached through inventory and health (all).
 TOOL_PRODUCTS = tuple(key for key, _, _, _ in REGISTRY_PRODUCTS)

@@ -539,8 +539,9 @@ operations apply --receipt ID --plan-sha256 HASH [--task UUID --thread ID]      
   - Both run the trusted `ddistro_server` with exactly `<verb> <product> --branch <choice>`. The
     branch must be one the product lists (default `main`).
   - `--force`, `repair` and `uninstall` are never used.
-- Shipped TTS/STT components `xtts`, `chatterbox`, `pockettts`, `audiocpp`, `omnivoice`,
-  `pipertts`, `parakeet`, `localwhisper`: `start`, `stop` and `restart`, no `--branch`.
+- Shipped TTS/STT and music components `xtts`, `chatterbox`, `pockettts`, `audiocpp`,
+  `omnivoice`, `pipertts`, `parakeet`, `localwhisper`, `acestep`: `start`, `stop` and `restart`,
+  no `--branch`.
   - `start` needs the component `stopped`: its start script exists and nothing listens on its port.
     It runs exactly `runuser -u dwemer -- /bin/bash <folder>/<start script>`, the script
     DwemerDistro runs at startup. The script must resolve inside the component folder.
@@ -826,7 +827,7 @@ There is no overall verdict: each check is `passed`, `failed`, or `skipped` with
 - `postgres.port`: TCP to `DDISTRO_POSTGRES_PORT` (the existing override) or 5432.
 - `component.<id>.port` (whole-distro only): an absent or unreadable startup marker is
   skipped. A present component is port-checked only when it has a known port: `xtts` 8020,
-  `omnivoice` 8021, `parakeet` 8022, `pockettts_audiocpp` 8086 (overridable by plain
+  `omnivoice` 8021, `parakeet` 8022, `acestep` 8026, `pockettts_audiocpp` 8086 (overridable by plain
   `NAME=port` lines of a root-owned `/etc/dwemerdistro_services.conf`, which is parsed, never
   sourced), and `chatterbox`/`pocket_tts` from their `.dwemerdistro-port` file (legacy 8020).
   Every other component is skipped with `no known local port contract`. Both files are read

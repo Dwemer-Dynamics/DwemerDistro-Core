@@ -48,6 +48,12 @@
       "commit": "67d2ec5057330e2fec65bcc3b9703404986ba939",
       "root": "/home/dwemer/omnivoice-tts",
       "manifest_sha256": "eb9412537cbdf9c96f280a0653b6fdc7170de0d33f564c6543712851f75a21e9"
+    },
+    "acestep": {
+      "repo": "https://github.com/Dwemer-Dynamics/ace-step",
+      "commit": "aca1265fa7c77263eda7cf0d67bb17284b9f6fe1",
+      "root": "/home/dwemer/ace-step",
+      "manifest_sha256": "b4c318d816329e4d33b17438fdceb997e718a0ac55e6b1da867699b7132bceec"
     }
   }
 }

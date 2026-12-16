@@ -206,8 +206,8 @@ def validate_manifest(manifest, component_id):
     if not isinstance(apt, list) or len(apt) > 32 or any(not isinstance(p, str) or not APT_NAME.match(p) for p in apt):
         fail("The manifest apt list must hold at most 32 Debian package names.")
     models = manifest.get("models", [])
-    if not isinstance(models, list) or len(models) > 16:
-        fail("The manifest may declare at most 16 models.")
+    if not isinstance(models, list) or len(models) > 32:
+        fail("The manifest may declare at most 32 models.")
     for index, model in enumerate(models):
         label = f"Model {index + 1}"
         require_keys(model, label, ("url", "sha256", "size", "dest"), ("modes",))

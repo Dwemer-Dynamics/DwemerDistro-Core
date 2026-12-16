@@ -85,6 +85,7 @@ COMPONENT_ROOTS = {
     "xtts": {"kind": "component", "path": "/home/dwemer/xtts-api-server"},
     "pipertts": {"kind": "component", "path": "/home/dwemer/piper"},
     "parakeet": {"kind": "component", "path": "/home/dwemer/parakeet-api-server"},
+    "acestep": {"kind": "component", "path": "/home/dwemer/ace-step", "deny_top": ("checkpoints",)},
     "localwhisper": {"kind": "component", "path": "/home/dwemer/remote-faster-whisper"},
     "text2vec": {"kind": "component", "path": "/home/dwemer/text2vec-api"},
     "llamacpp": {"kind": "component", "path": "/home/dwemer/llama-cpp", "deny_top": ("build",)},
@@ -105,7 +106,7 @@ ACCESS_ROOTS.update(COMPONENT_ROOTS)
 # or catalog. cuda and lmstudio have no root.
 CHANGE_ROOTS = frozenset(tuple(key for key, _, _, _, _ in REGISTRY_PRODUCTS) + (
     "minime", "chimmcp", "audiocpp", "pockettts", "higgs", "chatterbox", "omnivoice", "xtts", "pipertts", "parakeet",
-    "localwhisper", "text2vec", "llamacpp", "melotts", "mimic3", "dashboard"))
+    "acestep", "localwhisper", "text2vec", "llamacpp", "melotts", "mimic3", "dashboard"))
 for _root_id, _spec in ACCESS_ROOTS.items():
     _spec["change"] = _root_id in CHANGE_ROOTS and bool(_spec["path"]) and not _spec.get("unsupported")
 
