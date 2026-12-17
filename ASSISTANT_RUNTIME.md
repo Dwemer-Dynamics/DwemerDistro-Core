@@ -839,9 +839,10 @@ only, was never released). The files are read, never run. It describes the insta
 The broker runs the whole loop: the model requests, the tool calls (through the same `_start_tool` handlers, with
 broker-minted routing keys whose replies return to the broker, never through the client) and the turn end. So
 `ddistro/external/tool/call` and `ddistro/external/turn/end` are refused (`-32601`): no client tool result or early
-success is accepted. `thread/start`/`resume` results add `models`, the three fixed presets
-(`z-ai/glm-5.3`, `openai/gpt-6.1-sol`, `anthropic/claude-sonnet-5.5`) with `catalog {tools, images}` from the
-public catalog and `runtimeTested: false`. GLM 5.3 is text-only (`images: false`); a turn with image input for it is
+success is accepted. `thread/start`/`resume` results add `models` with `catalog {tools, images}` from the public
+catalog and `runtimeTested: false`. The six presets are `z-ai/glm-5.4` (the Launcher default for new chats),
+`openai/gpt-6.3-astra`, `anthropic/claude-fable-5.2`, `z-ai/glm-5.3`, `openai/gpt-6.1-sol` and
+`anthropic/claude-sonnet-5.5`. GLM 5.3 is text-only (`images: false`). A turn with image input for it is
 refused (`-32602`) before any key or provider call. The retired `google/gemma-4-31b-it` preset is no longer offered or
 accepted for new turns, but stored transcripts that used it stay readable.
 

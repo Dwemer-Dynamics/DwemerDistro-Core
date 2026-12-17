@@ -433,9 +433,10 @@ class OpenRouterEngine(unittest.TestCase):
         self.send("initialize", {"capabilities": capabilities})
         started = self.reply(self.send("ddistro/external/thread/start", {"engine": "openrouter"}))["result"]
         self.assertEqual([m["id"] for m in started["models"]],
-                         ["z-ai/glm-5.3", "openai/gpt-6.1-sol", "anthropic/claude-sonnet-5.5"])
+                         ["z-ai/glm-5.4", "openai/gpt-6.3-astra", "anthropic/claude-fable-5.2",
+                          "z-ai/glm-5.3", "openai/gpt-6.1-sol", "anthropic/claude-sonnet-5.5"])
         self.assertTrue(all(m["catalog"]["tools"] and m["runtimeTested"] is False for m in started["models"]))
-        self.assertEqual([m["catalog"]["images"] for m in started["models"]], [False, True, True])
+        self.assertEqual([m["id"] for m in started["models"] if not m["catalog"]["images"]], ["z-ai/glm-5.3"])
         return started["threadId"]
 
     def turn(self, thread, text="Check my distro", **changes):
@@ -473,6 +474,9 @@ class OpenRouterEngine(unittest.TestCase):
         self.assertEqual((first["model"], first["messages"][0]["role"]), ("openai/gpt-6.1-sol", "system"))
         self.assertEqual([t["function"]["name"] for t in first["tools"]], ["ddistro_read"])
         self.assertEqual(first["tools"][0]["function"]["parameters"], agent.TOOL_SPEC["inputSchema"])
+        self.assertIs(first["provider"]["require_parameters"], True)
+        self.assertEqual(first["tool_choice"], "auto")
+        self.assertNotIn("parallel_tool_calls", first)
         self.assertNotIn("models", first)  # never a fallback list
         self.assertEqual(self.secrets, [SECRET, SECRET])
         stored = json.dumps(self.threads.memory_histories)

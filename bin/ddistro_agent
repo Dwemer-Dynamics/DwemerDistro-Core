@@ -182,7 +182,10 @@ KEYS_TIMEOUT = 150
 KEYS_OUTPUT_LIMIT = 262144
 # Fixed presets whose public catalog entries list tool input (and image input unless text-only). Not a claim that a
 # provider run was tested.
-OPENROUTER_MODELS = (("z-ai/glm-5.3", "GLM 5.3 (Z.ai) via OpenRouter"),
+OPENROUTER_MODELS = (("z-ai/glm-5.4", "GLM 5.4 (Z.ai) via OpenRouter"),
+                     ("openai/gpt-6.3-astra", "GPT-6.3 Astra (OpenAI) via OpenRouter"),
+                     ("anthropic/claude-fable-5.2", "Claude Fable 5.2 (Anthropic) via OpenRouter"),
+                     ("z-ai/glm-5.3", "GLM 5.3 (Z.ai) via OpenRouter"),
                      ("openai/gpt-6.1-sol", "GPT-6.1 Sol (OpenAI) via OpenRouter"),
                      ("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5 (Anthropic) via OpenRouter"))
 OPENROUTER_TEXT_ONLY = ("z-ai/glm-5.3",)
@@ -3736,7 +3739,8 @@ class OpenRouterTurn:
                 # Only hosts that honor every parameter (tools) may serve it; never a model list or fallback.
                 "provider": {"require_parameters": True}}
         if tools:
-            body.update(tools=tools, tool_choice="auto", parallel_tool_calls=False)
+            # Core runs calls sequentially. Requiring parallel_tool_calls even when false excludes some tool providers.
+            body.update(tools=tools, tool_choice="auto")
         calls = {}
         stream = self.broker.provider_stream(json.dumps(body, separators=(",", ":")).encode(), secret, self)
         try:
