@@ -473,6 +473,9 @@ class OpenRouterEngine(unittest.TestCase):
         self.assertEqual((first["model"], first["messages"][0]["role"]), ("openai/gpt-6.1-sol", "system"))
         self.assertEqual([t["function"]["name"] for t in first["tools"]], ["ddistro_read"])
         self.assertEqual(first["tools"][0]["function"]["parameters"], agent.TOOL_SPEC["inputSchema"])
+        self.assertIs(first["provider"]["require_parameters"], True)
+        self.assertEqual(first["tool_choice"], "auto")
+        self.assertNotIn("parallel_tool_calls", first)
         self.assertNotIn("models", first)  # never a fallback list
         self.assertEqual(self.secrets, [SECRET, SECRET])
         stored = json.dumps(self.threads.memory_histories)

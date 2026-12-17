@@ -3736,7 +3736,8 @@ class OpenRouterTurn:
                 # Only hosts that honor every parameter (tools) may serve it; never a model list or fallback.
                 "provider": {"require_parameters": True}}
         if tools:
-            body.update(tools=tools, tool_choice="auto", parallel_tool_calls=False)
+            # Core runs calls sequentially. Requiring parallel_tool_calls even when false excludes some tool providers.
+            body.update(tools=tools, tool_choice="auto")
         calls = {}
         stream = self.broker.provider_stream(json.dumps(body, separators=(",", ":")).encode(), secret, self)
         try:
