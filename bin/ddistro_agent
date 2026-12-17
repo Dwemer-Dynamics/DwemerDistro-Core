@@ -182,7 +182,10 @@ KEYS_TIMEOUT = 150
 KEYS_OUTPUT_LIMIT = 262144
 # Fixed presets whose public catalog entries list tool input (and image input unless text-only). Not a claim that a
 # provider run was tested.
-OPENROUTER_MODELS = (("z-ai/glm-5.3", "GLM 5.3 (Z.ai) via OpenRouter"),
+OPENROUTER_MODELS = (("z-ai/glm-5.4", "GLM 5.4 (Z.ai) via OpenRouter"),
+                     ("openai/gpt-6.3-astra", "GPT-6.3 Astra (OpenAI) via OpenRouter"),
+                     ("anthropic/claude-fable-5.2", "Claude Fable 5.2 (Anthropic) via OpenRouter"),
+                     ("z-ai/glm-5.3", "GLM 5.3 (Z.ai) via OpenRouter"),
                      ("openai/gpt-6.1-sol", "GPT-6.1 Sol (OpenAI) via OpenRouter"),
                      ("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5 (Anthropic) via OpenRouter"))
 OPENROUTER_TEXT_ONLY = ("z-ai/glm-5.3",)

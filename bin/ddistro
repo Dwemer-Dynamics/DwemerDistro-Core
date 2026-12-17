@@ -589,7 +589,9 @@ def cmd_capabilities(opts, ctx):
                                       "openrouter": {"endpoint": "https://openrouter.ai/api/v1/chat/completions",
                                                      "key": "global key, provider openrouter, chosen per turn by keyId",
                                                      # Must match ddistro_agent OPENROUTER_MODELS.
-                                                     "models": ["z-ai/glm-5.3", "openai/gpt-6.1-sol",
+                                                     "models": ["z-ai/glm-5.4", "openai/gpt-6.3-astra",
+                                                                "anthropic/claude-fable-5.2",
+                                                                "z-ai/glm-5.3", "openai/gpt-6.1-sol",
                                                                 "anthropic/claude-sonnet-5.5"],
                                                      "runtime_tested": False}},
         "assistant_foundations": {"available": foundations, "reason": foundations_reason,
