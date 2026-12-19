@@ -148,7 +148,8 @@ EXTERNAL_CALL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 # Unanswered ddistro/external/tool/call requests per session (each is bounded by the turn budgets as well).
 EXTERNAL_PENDING_CALLS = 32
 EXTERNAL_METHODS = ("ddistro/external/thread/start", "ddistro/external/thread/resume", "ddistro/external/turn/start",
-                    "ddistro/external/tool/call", "ddistro/external/turn/end", "ddistro/external/thread/turns/list")
+                    "ddistro/external/tool/call", "ddistro/external/turn/end", "ddistro/external/thread/turns/list",
+                    "ddistro/external/providers/list")
 # Web clients (ddistro_api register --kind web) bring their own tools. ddistro_api, never a remote caller, hands the
 # broker the client's bounded manifest before initialize; the broker declares those tools beside ddistro_read and
 # relays each call to ddistro_api as a ddistro/client/tool/call request, which ddistro_api answers from the client's
@@ -175,6 +176,12 @@ CLIENT_SYSTEM = (
 # selected global OpenRouter key, resolved per turn through ddistro_keys and kept in this process only.
 OPENROUTER_HOST = "openrouter.ai"
 OPENROUTER_PATH = "/api/v1/chat/completions"
+# Public model metadata (no key): the hosts that serve one preset, for the Launcher's provider choice.
+OPENROUTER_ENDPOINTS_PATH = "/api/v1/models/%s/endpoints"
+OPENROUTER_ENDPOINTS_LIMIT = 2 * 1024 * 1024
+OPENROUTER_PROVIDERS = 128
+# An endpoint slug such as "examplehost/fast"; sent as the only entry of provider.order with fallbacks off.
+OPENROUTER_PROVIDER_TAG = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}(?:/[a-z0-9._-]{1,63}){0,3}\Z")
 OPENROUTER_ORIGINS = ("https://openrouter.ai:443", "https://openrouter.ai")
 KEYS_HELPER = "/usr/local/bin/ddistro_keys"
 # One deadline across global-status and global-reveal; the helper's own install and php steps fit inside it.
@@ -187,11 +194,13 @@ OPENROUTER_MODELS = (("z-ai/glm-5.4", "GLM 5.4 (Z.ai) via OpenRouter"),
                      ("anthropic/claude-fable-5.2", "Claude Fable 5.2 (Anthropic) via OpenRouter"),
                      ("z-ai/glm-5.3", "GLM 5.3 (Z.ai) via OpenRouter"),
                      ("openai/gpt-6.1-sol", "GPT-6.1 Sol (OpenAI) via OpenRouter"),
-                     ("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5 (Anthropic) via OpenRouter"))
+                     ("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5 (Anthropic) via OpenRouter"),
+                     ("z-ai/glm-5.3-flash", "GLM 5.3 Flash (Z.ai) via OpenRouter"),
+                     ("deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash (DeepSeek) via OpenRouter"))
 OPENROUTER_TEXT_ONLY = ("z-ai/glm-5.3",)
 # Retired presets: still valid in a stored transcript so old chats stay readable, never offered or started.
 OPENROUTER_RETIRED_MODELS = ("google/gemma-4-31b-it",)
-OPENROUTER_TURN_KEYS = ("threadId", "model", "keyId", "input", "instructions")
+OPENROUTER_TURN_KEYS = ("threadId", "model", "keyId", "input", "instructions", "provider")
 KEY_ID_PATTERN = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 OPENROUTER_SECRET = re.compile(r"^[\x21-\x7e]{8,512}\Z")
 IMAGE_DATA_URL = re.compile(r"^data:image/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}\Z")
@@ -205,6 +214,9 @@ OPENROUTER_TOOL_CALLS = 8
 OPENROUTER_ARGUMENTS = 64 * 1024
 OPENROUTER_CONNECT_TIMEOUT = 20
 OPENROUTER_READ_TIMEOUT = 120
+# OpenRouter's ": OPENROUTER PROCESSING" keepalives reset the socket timeout, so a host that sends only those for this
+# long (no answer, reasoning or tool data) fails the round as provider_stalled.
+OPENROUTER_STALL_TIMEOUT = 90
 OPENROUTER_LINE_LIMIT = 1024 * 1024
 OPENROUTER_RESPONSE_LIMIT = 8 * 1024 * 1024
 # A tool call can wait for an approval card (600 s) or a live run; past this the call is answered as cancelled.
@@ -3513,7 +3525,7 @@ def openrouter_stream(body, secret, turn):
         if not (response.getheader("Content-Type") or "").startswith("text/event-stream"):
             raise ProviderError("malformed_response", "OpenRouter sent an unexpected response; the outcome is unknown "
                                                       "and nothing was retried.")
-        total = 0
+        total, active = 0, time.monotonic()
         while True:
             line = response.readline(OPENROUTER_LINE_LIMIT + 1)
             if not line or turn.cancelled is not None:
@@ -3523,7 +3535,12 @@ def openrouter_stream(body, secret, turn):
                 raise ProviderError("response_too_large", "OpenRouter's response exceeded Core's limit.")
             line = line.strip()
             if not line.startswith(b"data:"):
-                continue  # blank separators, ": OPENROUTER PROCESSING" comments, event names
+                # Blank separators, ": OPENROUTER PROCESSING" comments, event names: not progress.
+                if time.monotonic() - active > OPENROUTER_STALL_TIMEOUT:
+                    raise ProviderError("provider_stalled", "OpenRouter's provider sent nothing for %d s; nothing "
+                                        "was retried." % OPENROUTER_STALL_TIMEOUT)
+                continue
+            active = time.monotonic()
             data = line[5:].strip()
             if data == b"[DONE]":
                 return
@@ -3549,6 +3566,49 @@ def openrouter_models():
     return [{"id": model, "label": label, "catalog": {"tools": True, "images": model not in OPENROUTER_TEXT_ONLY},
              "runtimeTested": False}
             for model, label in OPENROUTER_MODELS]
+
+
+def openrouter_providers(model):
+    """The hosts OpenRouter lists for one preset that accept tools, cheapest output first: [{tag, name, quantization,
+    promptPrice, completionPrice, uptime}] (USD per million tokens, uptime % over 30 min or None). A public GET with
+    no key; redirects are errors and nothing is retried."""
+    conn = http.client.HTTPSConnection(OPENROUTER_HOST, 443, timeout=OPENROUTER_CONNECT_TIMEOUT,
+                                       context=ssl.create_default_context())
+    try:
+        conn.request("GET", OPENROUTER_ENDPOINTS_PATH % model, headers={
+            "Accept": "application/json", "User-Agent": "DwemerDistro-Assistant"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise provider_message(response.status, response.read(65536), "")
+        data = response.read(OPENROUTER_ENDPOINTS_LIMIT + 1)
+        if len(data) > OPENROUTER_ENDPOINTS_LIMIT:
+            raise ProviderError("response_too_large", "OpenRouter's provider list exceeded Core's limit.")
+        endpoints = (json.loads(data).get("data") or {}).get("endpoints")
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        raise ProviderError("network_error", "OpenRouter's provider list could not be read.") from None
+    finally:
+        conn.close()
+    providers = []
+    for entry in endpoints if isinstance(endpoints, list) else ():
+        if not isinstance(entry, dict):
+            continue
+        tag, pricing = entry.get("tag"), entry.get("pricing")
+        if (not isinstance(tag, str) or not OPENROUTER_PROVIDER_TAG.match(tag) or not isinstance(pricing, dict)
+                or "tools" not in (entry.get("supported_parameters") or ())):
+            continue
+        try:
+            prompt, completion = float(pricing.get("prompt")) * 1e6, float(pricing.get("completion")) * 1e6
+        except (TypeError, ValueError):
+            continue
+        uptime, quantization = entry.get("uptime_last_30m"), entry.get("quantization")
+        providers.append({"tag": tag, "name": str(entry.get("provider_name") or tag)[:64],
+                          "quantization": quantization[:16] if isinstance(quantization, str)
+                          and quantization != "unknown" else None,
+                          "promptPrice": round(prompt, 4), "completionPrice": round(completion, 4),
+                          "uptime": round(uptime, 1) if isinstance(uptime, (int, float))
+                          and not isinstance(uptime, bool) else None})
+    providers.sort(key=lambda item: (item["completionPrice"], item["tag"]))
+    return providers[:OPENROUTER_PROVIDERS]
 
 
 def openrouter_input(items):
@@ -3610,9 +3670,10 @@ class OpenRouterTurn:
     approvals, grants, journals and redaction are unchanged. Only cancel() is called from other threads; the final
     turn/completed is sent by this thread after its I/O has closed, so the API reservation covers all provider work."""
 
-    def __init__(self, broker, thread_id, turn_id, model, key_id, user_item, instructions, history):
+    def __init__(self, broker, thread_id, turn_id, model, key_id, user_item, instructions, history, provider=None):
         self.broker, self.thread_id, self.turn_id = broker, thread_id, turn_id
         self.model, self.key_id, self.user_item, self.instructions = model, key_id, user_item, instructions
+        self.provider = provider
         self.history = history
         self.record = {"id": turn_id, "status": "inProgress", "model": model, "error": None,
                        "startedAt": int(time.time()), "completedAt": None, "items": [self.history_item(user_item)]}
@@ -3735,9 +3796,11 @@ class OpenRouterTurn:
 
     def round(self, messages, tools, secret):
         """One streamed model request: agentMessage deltas (coalesced, never written per token) and tool calls."""
+        # Only hosts that honor every parameter (tools) may serve it; never a model list. A chosen host is the only
+        # one tried; otherwise OpenRouter picks the fastest host rather than its default price-weighted spread.
+        routing = {"order": [self.provider], "allow_fallbacks": False} if self.provider else {"sort": "throughput"}
         body = {"model": self.model, "messages": messages, "stream": True,
-                # Only hosts that honor every parameter (tools) may serve it; never a model list or fallback.
-                "provider": {"require_parameters": True}}
+                "provider": dict(routing, require_parameters=True)}
         if tools:
             # Core runs calls sequentially. Requiring parallel_tool_calls even when false excludes some tool providers.
             body.update(tools=tools, tool_choice="auto")
@@ -3780,7 +3843,7 @@ class OpenRouterTurn:
     def read_stream(self, stream, secret, calls):
         """The round's chunks into (text, unsent delta, agentMessage item, finish reason); tool-call parts go into
         calls. Once the turn is cancelled nothing more is read or sent to the client."""
-        text, pending, item, flushed, finish = "", "", None, time.monotonic(), None
+        text, pending, item, flushed, finish, thinking = "", "", None, time.monotonic(), None, False
         for chunk in stream:
             if self.cancelled is not None:
                 break
@@ -3791,6 +3854,10 @@ class OpenRouterTurn:
             choices = chunk.get("choices")
             choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
             delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+            if not thinking and item is None and (delta.get("reasoning") or delta.get("reasoning_details")):
+                # Reasoning text is never shown or stored; the client only learns the model is thinking, once a round.
+                thinking = True
+                self.notify("ddistro/external/thinking")
             if isinstance(delta.get("content"), str) and delta["content"]:
                 if item is None:
                     item = {"type": "agentMessage", "id": self.item_id(), "text": ""}
@@ -3942,6 +4009,7 @@ class Broker:
         self.external_seq = 0
         # OpenRouter engine: the key resolver and transport (replaced only by tests; never a caller endpoint).
         self.provider_key, self.provider_stream = openrouter_io or (openrouter_key, openrouter_stream)
+        self.provider_list = openrouter_providers
         # Web client tools: the manifest ddistro_api sets once (CLIENT_MANIFEST_METHOD), the relayed calls awaiting the
         # client's answer by routing key, and the calls per (thread, turn).
         self.client_manifest = None
@@ -4376,6 +4444,9 @@ class Broker:
         if method == "ddistro/external/turn/start" and self.engine == "openrouter":
             self._openrouter_turn_start(request_id, params)
             return
+        if method == "ddistro/external/providers/list":
+            self._openrouter_providers(request_id, params)
+            return
         if method in ("ddistro/external/thread/start", "ddistro/external/thread/resume"):
             with self.state_lock:
                 active = self.external_turn is not None
@@ -4540,6 +4611,9 @@ class Broker:
         if instructions is not None and (not isinstance(instructions, str)
                                          or len(instructions) > OPENROUTER_INSTRUCTIONS):
             raise PolicyError(-32602, "invalid parameter: instructions")
+        provider = params.get("provider")
+        if provider is not None and (not isinstance(provider, str) or not OPENROUTER_PROVIDER_TAG.match(provider)):
+            raise PolicyError(-32602, "provider must be an OpenRouter endpoint slug such as examplehost/fast")
         content = openrouter_input(params.get("input"))
         if model in OPENROUTER_TEXT_ONLY and any(part["type"] == "image" for part in content):
             raise PolicyError(-32602, "this model takes text input only")
@@ -4557,7 +4631,8 @@ class Broker:
                 raise PolicyError(-32001, "an external turn is already active")
             turn_id = str(uuid.uuid4())
             user_item = {"type": "userMessage", "id": turn_id + ":0", "content": content}
-            driver = OpenRouterTurn(self, thread_id, turn_id, model, key_id, user_item, instructions, history)
+            driver = OpenRouterTurn(self, thread_id, turn_id, model, key_id, user_item, instructions, history,
+                                    provider)
             try:
                 # Saved once at the start and once at the end; never per token.
                 self.threads.save_history(thread_id, dict(history, turns=history["turns"] + [driver.record]))
@@ -4569,6 +4644,28 @@ class Broker:
         self._to_client(encode({"id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress"},
                                                              "model": model, "keyId": key_id}}))
         driver.thread.start()
+
+    def _openrouter_providers(self, request_id, params):
+        """ddistro/external/providers/list {model}: the preset's OpenRouter hosts, read off the broker's request thread
+        so the session keeps relaying while it runs. -32001 with a fixed message when the list cannot be read."""
+        if self.engine != "openrouter":
+            raise PolicyError(-32601, "provider lists are only for the OpenRouter engine")
+        reject_unknown(params, ("model",))
+        model = params.get("model")
+        if model not in [preset for preset, _ in OPENROUTER_MODELS]:
+            raise PolicyError(-32602, "model must be one of the OpenRouter presets")
+
+        def run():
+            try:
+                providers = self.provider_list(model)
+            except ProviderError as exc:
+                self._reply_error(request_id, -32001, exc.message)
+                return
+            except Exception:
+                self._reply_error(request_id, -32001, "OpenRouter's provider list could not be read.")
+                return
+            self._to_client(encode({"id": request_id, "result": {"model": model, "providers": providers}}))
+        threading.Thread(target=run, daemon=True).start()
 
     def _openrouter_call(self, driver, call_id, tool, arguments):
         """One OpenRouter tool call through _start_tool with a broker-minted routing key; the reply comes back through

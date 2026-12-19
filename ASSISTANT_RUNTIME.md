@@ -840,17 +840,20 @@ The broker runs the whole loop: the model requests, the tool calls (through the 
 broker-minted routing keys whose replies return to the broker, never through the client) and the turn end. So
 `ddistro/external/tool/call` and `ddistro/external/turn/end` are refused (`-32601`): no client tool result or early
 success is accepted. `thread/start`/`resume` results add `models` with `catalog {tools, images}` from the public
-catalog and `runtimeTested: false`. The six presets are `z-ai/glm-5.4` (the Launcher default for new chats),
-`openai/gpt-6.3-astra`, `anthropic/claude-fable-5.2`, `z-ai/glm-5.3`, `openai/gpt-6.1-sol` and
-`anthropic/claude-sonnet-5.5`. GLM 5.3 is text-only (`images: false`). A turn with image input for it is
+catalog and `runtimeTested: false`. The eight presets are `z-ai/glm-5.4` (the Launcher default for new chats),
+`openai/gpt-6.3-astra`, `anthropic/claude-fable-5.2`, `z-ai/glm-5.3`, `openai/gpt-6.1-sol`,
+`anthropic/claude-sonnet-5.5`, `z-ai/glm-5.3-flash` and `deepseek/deepseek-v4.1-flash`. GLM 5.3 is text-only (`images: false`). A turn with image input for it is
 refused (`-32602`) before any key or provider call. The retired `google/gemma-4-31b-it` preset is no longer offered or
 accepted for new turns, but stored transcripts that used it stay readable.
 
 `ddistro/external/turn/start` takes `threadId, model` (a preset), `keyId` (a global key UUID), `input` (`text` items
 and up to four `image` items with an inline `data:image/png|jpeg|webp|gif;base64` URL of at most 4 MiB; no paths or
-remote URLs) and optional `instructions` (at most 32 KiB, appended to Core's own system prompt). It answers
+remote URLs), optional `instructions` (at most 32 KiB, appended to Core's own system prompt) and optional
+`provider` (an OpenRouter endpoint slug such as `examplehost/fast`; absent means automatic). It answers
 `{turn, model, keyId}` after `turn/started`, then streams `item/started`/`item/completed` for `userMessage`,
-`agentMessage` and `dynamicToolCall` items and coalesced `item/agentMessage/delta`, and ends with
+`agentMessage` and `dynamicToolCall` items and coalesced `item/agentMessage/delta`, at most one
+`ddistro/external/thinking {threadId, turnId}` per model request when the model streams reasoning before any answer
+text (the reasoning itself is never sent or stored), and ends with
 `turn/completed {threadId, turn: {id, status, error?: {code, message}}}` (`completed`, `interrupted` or `failed`).
 That notification is sent only after the provider socket is closed, so the API reservation covers all provider work.
 
@@ -861,8 +864,17 @@ request. The value never leaves the broker process: not in argv, env, logs, hist
 (provider error text is scrubbed of it, then redacted). No other key, provider or model is ever substituted.
 
 Each model request is one streamed `POST https://openrouter.ai/api/v1/chat/completions` (stdlib TLS with system CAs),
-with `provider.require_parameters` and no model list. Redirects are errors, nothing is retried, and a stream that
-breaks mid-answer fails as an unknown outcome. An answer cut off at the model's output limit (`finish_reason: length`)
+with `provider.require_parameters` and no model list. With a `provider` slug the request carries
+`provider.order: [slug]` and `allow_fallbacks: false`, so only that host is tried; without one it carries
+`provider.sort: "throughput"`, so OpenRouter prefers the fastest host over its default price-weighted spread.
+Redirects are errors, nothing is retried, and a stream that breaks mid-answer fails as an unknown outcome. A stream
+that sends only keepalive comments for 90 s (no answer, reasoning or tool data) fails with `provider_stalled`.
+
+`ddistro/external/providers/list {model}` (a preset; OpenRouter sessions only) reads OpenRouter's public
+`GET /api/v1/models/<model>/endpoints` without a key, on its own thread, and answers `{model, providers: [{tag, name,
+quantization, promptPrice, completionPrice, uptime}]}`: hosts that accept tools, cheapest output first, at most 128,
+prices in USD per million tokens and `uptime` the 30-minute percentage or null. A failed read is `-32001`; nothing is
+cached or retried. An answer cut off at the model's output limit (`finish_reason: length`)
 fails with `provider_finish`: its text is kept and shown, its tool calls never run, and nothing is continued. Stop,
 archive, delete, detach, the API's 60 s silence watchdog, session end, and ignoring the per-turn tool limit until twice
 that limit all cancel the turn: the key helper's process group is killed, and the socket is closed. The connection is

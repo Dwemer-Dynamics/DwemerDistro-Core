@@ -434,7 +434,8 @@ class OpenRouterEngine(unittest.TestCase):
         started = self.reply(self.send("ddistro/external/thread/start", {"engine": "openrouter"}))["result"]
         self.assertEqual([m["id"] for m in started["models"]],
                          ["z-ai/glm-5.4", "openai/gpt-6.3-astra", "anthropic/claude-fable-5.2",
-                          "z-ai/glm-5.3", "openai/gpt-6.1-sol", "anthropic/claude-sonnet-5.5"])
+                          "z-ai/glm-5.3", "openai/gpt-6.1-sol", "anthropic/claude-sonnet-5.5",
+                          "z-ai/glm-5.3-flash", "deepseek/deepseek-v4.1-flash"])
         self.assertTrue(all(m["catalog"]["tools"] and m["runtimeTested"] is False for m in started["models"]))
         self.assertEqual([m["id"] for m in started["models"] if not m["catalog"]["images"]], ["z-ai/glm-5.3"])
         return started["threadId"]
@@ -474,7 +475,7 @@ class OpenRouterEngine(unittest.TestCase):
         self.assertEqual((first["model"], first["messages"][0]["role"]), ("openai/gpt-6.1-sol", "system"))
         self.assertEqual([t["function"]["name"] for t in first["tools"]], ["ddistro_read"])
         self.assertEqual(first["tools"][0]["function"]["parameters"], agent.TOOL_SPEC["inputSchema"])
-        self.assertIs(first["provider"]["require_parameters"], True)
+        self.assertEqual(first["provider"], {"require_parameters": True, "sort": "throughput"})
         self.assertEqual(first["tool_choice"], "auto")
         self.assertNotIn("parallel_tool_calls", first)
         self.assertNotIn("models", first)  # never a fallback list
@@ -537,6 +538,7 @@ class OpenRouterEngine(unittest.TestCase):
                  {"type": "image", "url": "data:image/png;base64,iVBORw0KGgo="}]
         for change in ({"model": "openai/gpt-4o"}, {"model": "google/gemma-4-31b-it"},
                        {"model": "z-ai/glm-5.3", "input": image}, {"keyId": "not-a-uuid"},
+                       {"provider": "Not A Slug"}, {"provider": ["examplehost"]},
                        {"endpoint": "https://example.com"},
                        {"input": [{"type": "localImage", "path": "/etc/shadow"}]},
                        {"input": [{"type": "image", "url": "https://example.com/x.png"}]},
@@ -565,6 +567,24 @@ class OpenRouterEngine(unittest.TestCase):
         for body in (self.bodies[4], self.bodies[5]):
             sent = [call["function"]["arguments"] for m in body["messages"] for call in m.get("tool_calls", ())]
             self.assertEqual(sent, ['{"operation":"status"}', "{}", "{}", "{}"])
+
+    def test_chosen_provider_host_list_and_thinking_signal(self):
+        thread = self.open_chat()
+        hosts = [{"tag": "examplehost/fast", "name": "Example Host"}]
+        self.broker.provider_list = lambda model: hosts if model == "z-ai/glm-5.3-flash" else []
+        listed = self.reply(self.send("ddistro/external/providers/list", {"model": "z-ai/glm-5.3-flash"}))
+        self.assertEqual(listed["result"], {"model": "z-ai/glm-5.3-flash", "providers": hosts})
+        for params in ({"model": "openai/gpt-4o"}, {"model": "z-ai/glm-5.3-flash", "extra": 1}):
+            self.assertEqual(self.reply(self.send("ddistro/external/providers/list", params))["error"]["code"], -32602)
+        reasoning = [{"choices": [{"delta": {"reasoning": "Let me check"}}]},
+                     {"choices": [{"delta": {"reasoning": " the services."}}]}] + text_chunks("All fine.")
+        self.scripts = [reasoning]
+        self.assertEqual(self.run_turn(thread, provider="examplehost/fast")[1]["status"], "completed")
+        self.assertEqual(self.bodies[0]["provider"], {"order": ["examplehost/fast"], "allow_fallbacks": False,
+                                                      "require_parameters": True})
+        thinking = [m for m in self.messages() if m.get("method") == "ddistro/external/thinking"]
+        self.assertEqual(len(thinking), 1)
+        self.assertNotIn("Let me check", self.client.getvalue().decode())
 
     def test_key_http_and_stream_failures_are_clear_and_never_retried(self):
         thread = self.open_chat()
