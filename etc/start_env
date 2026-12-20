@@ -468,6 +468,10 @@ if [ -e /usr/local/bin/ddistro_lmstudio ]; then
       runuser -u dwemer -- /usr/local/bin/ddistro_lmstudio autostart; } || echo 'LM Studio startup failed; open its manager for details.'
 fi
 
+if [ -f /home/dwemer/ComfyUI/.enabled ]; then
+    runuser -u dwemer -- /usr/local/bin/ddistro_comfyui start || echo 'ComfyUI startup failed; see /home/dwemer/ComfyUI/server.log'
+fi
+
 # Higgs is opt-in and uses a dedicated runtime and port.
 if [ -f /home/dwemer/higgs-tts/.enabled ] && [ -x /home/dwemer/higgs-tts/service.sh ]; then
     /home/dwemer/higgs-tts/service.sh start || echo 'Higgs startup failed; see /home/dwemer/higgs-tts/server.log'
@@ -645,6 +649,7 @@ for managed_product_line in "${MANAGED_PRODUCTS[@]}"; do
     read -r _ _ _ _ system_service <<< "$managed_product_line"
     if [ "$system_service" != "-" ] && [ -x "/etc/init.d/$system_service" ]; then service "$system_service" stop; fi
 done
+if [ -f /home/dwemer/ComfyUI/.pid ]; then runuser -u dwemer -- /usr/local/bin/ddistro_comfyui stop; fi
 if [ -x /home/dwemer/higgs-tts/service.sh ]; then /home/dwemer/higgs-tts/service.sh stop; fi
 if [ -x /usr/local/bin/ddistro_app_services ]; then /usr/local/bin/ddistro_app_services stop >/dev/null 2>&1 || true; fi
 if [ -x /usr/local/bin/ddistro_custom_mod ]; then /usr/local/bin/ddistro_custom_mod stop-services || true; fi

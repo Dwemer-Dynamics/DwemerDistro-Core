@@ -2704,7 +2704,7 @@ CATALOG_MAX_SEGMENTS = 10
 CATALOG_GLOB_SCAN = 256  # directory entries examined for the one glob segment
 CATALOG_LINK_HOPS = 8
 CATALOG_ROOTS = ("/home/dwemer/", "/var/www/html/", "/usr/")
-CATALOG_ROLES = ("llm", "embeddings", "tts", "stt", "music", "mcp", "dashboard", "gpu_runtime", "runtime")
+CATALOG_ROLES = ("llm", "embeddings", "tts", "stt", "music", "image", "mcp", "dashboard", "gpu_runtime", "runtime")
 CATALOG_LEAVES = ("exists", "file", "dir", "glob", "which")
 CATALOG_STATES = ("present", "absent", "unknown")
 CATALOG_UNKNOWN = ("unreadable", "unsafe", "unsafe_redirect", "redirect_limit", "scan_limit")
@@ -3267,6 +3267,7 @@ HEALTH_COMPONENT_PORTS = {
     "xtts": ("XTTS_PORT", 8020, None),
     "omnivoice": ("OMNIVOICE_PORT", 8021, None),
     "parakeet": ("PARAKEET_PORT", 8022, None),
+    "comfyui": (None, 8188, None),
     "acestep": ("ACESTEP_PORT", 8026, None),
     "chatterbox": (None, 8020, "/home/dwemer/chatterbox/.dwemerdistro-port"),
     "pocket_tts": (None, 8020, "/home/dwemer/pocket-tts/.dwemerdistro-port"),
