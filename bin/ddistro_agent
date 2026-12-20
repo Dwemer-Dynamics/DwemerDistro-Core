@@ -55,23 +55,23 @@ import types
 import uuid
 
 PROVIDER = "codex"
-CODEX_VERSION = "0.163.0"
+CODEX_VERSION = "0.179.0"
 RUNTIME_ROOT = "/opt/dwemerdistro-agent"
 RUNTIME_DIR = RUNTIME_ROOT + "/runtime"
 RUNTIME_NAME = "codex-x86_64-unknown-linux-musl"
 RUNTIME_BINARY = RUNTIME_DIR + "/" + RUNTIME_NAME
 RUNTIME_BIN_DIR = RUNTIME_DIR + "/bin"
-# Extracted binary from rust-v0.163.0 codex-x86_64-unknown-linux-musl.tar.gz
-# (archive sha256 beb339e8ecd9ba057a6bb2dc81ad8ca474812edfbf0fc5056ca818797648dde4).
-RUNTIME_SHA256 = "399ff69c431c066e40de318fba45c2b07f45a76b19939d247ee4828fc70c4215"
+# Extracted binary from rust-v0.179.0 codex-x86_64-unknown-linux-musl.tar.gz
+# (archive sha256 8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74).
+RUNTIME_SHA256 = "edfc602904a8b44824d8741ee1c38574ba880734157e17181de72aa56deac316"
 RUNTIME_LINKS = ("codex", "codex-linux-sandbox")
 # Models whose metadata selects code_mode_only run every tool through this companion, and
-# 0.163.0 has no in-process runner: without it they fail closed. Codex spawns it from the
+# 0.179.0 has no in-process runner: without it they fail closed. Codex spawns it from the
 # runtime binary's directory over stdio, inside the outer sandbox, with no network listener.
-# Extracted binary from rust-v0.163.0 codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz
-# (archive sha256 314263128ba6592e7e807c265deeaf928a692b72dcbfeb5e0b20c9423b703529).
+# Extracted binary from rust-v0.179.0 codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz
+# (archive sha256 38d6eed0a9bd7c7aad9d038c9a9c3bad36edf669b9523aec4723abef11b3763a).
 CODE_MODE_HOST = RUNTIME_DIR + "/codex-code-mode-host"
-CODE_MODE_HOST_SHA256 = "8724d73ec190536233ab4628d24a071bfbcf27e5124f08fe35129f26fe48b916"
+CODE_MODE_HOST_SHA256 = "f7d8d2508f4c757b712ba736579b95d3249b602245136760cd95770cd21d9fec"
 BWRAP = "/usr/bin/bwrap"
 GUARD_PYTHON = "/usr/bin/python3"
 AGENT_USER = "ddagent"
