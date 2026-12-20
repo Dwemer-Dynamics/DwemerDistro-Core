@@ -292,6 +292,23 @@ class Preferences(unittest.TestCase):
         stable.unlink()
         self.assertEqual(m.trixie_preference_problems(), [])
 
+    def test_only_the_planned_extension_pin_is_accepted_and_reused(self):
+        state = {"args": ["other", "db-17-example=2"]}
+        selected = m.extension_selections(state["args"])
+        path = self.parts / m.EXTENSION_PINS_NAME
+        self.assertEqual(m.persist_extension_preferences({"args": ["other"]}), [])
+        self.assertTrue(m.trixie_preference_problems(selected=selected))
+        with patch.object(m.os, "fchmod", create=True):
+            self.assertEqual(m.persist_extension_preferences(state), [str(path)])
+        self.assertIn("Package: db-17-example\nPin: version 2\nPin-Priority: 990", path.read_text())
+        self.assertEqual(m.trixie_preference_problems(selected=selected), [])
+        self.assertEqual(m.persist_extension_preferences(state), [str(path)])
+        path.write_text("changed")
+        self.assertTrue(m.trixie_preference_problems(selected=selected))
+        with self.assertRaises(ValueError):
+            m.persist_extension_preferences(state)
+        self.assertEqual(path.read_text(), "changed")
+
     def test_the_drift_guard_skips_the_apt_files_the_cutover_rewrites(self):
         conffiles = "/etc/apt/preferences.d/stable 0123\n/etc/apt/sources.list 4567\n"
         with patch.object(m, "output", return_value=conffiles), patch.object(m.os.path, "isfile", return_value=True), \
@@ -428,6 +445,35 @@ class Plan(unittest.TestCase):
             "php8.2-cli": {"status": "ii", "version": "8.2.29-1~deb12u1", "source": "php8.2", "arch": "amd64"},
         }
         self.policy = {"postgresql-15": {"target": True}, "postgresql-17": {"target": True}}
+
+    def test_fallback_uses_the_newest_safe_build_for_every_database(self):
+        name = f"{m.PG_CONF.name}-17-example"
+        source = f"100 https://{m.PGDG_HOST}{m.PGDG_PATH} trixie-pgdg/main amd64 Packages"
+        sources = {"6": [source], "5": [source, "100 other"], "4": [source], "3": [source], "1": [source]}
+        inventory = {"extensions": {"a": [["ext", "1", True]], "b": [["ext", "2", True]]}}
+        installed = {"ext.control": name, "ext--1.sql": name, "ext--2.sql": name}
+
+        def files(plan):
+            paths = ["ext.control", "ext--2.sql"]
+            if plan["upgrade"][name]["to"] == "3":
+                paths.append("ext--1.sql")
+            return {name: [m.EXTENSION_DIR + p for p in paths]}, installed
+
+        latest = f"Inst {name} [2] (6 stable [amd64])"
+        with tempfile.TemporaryDirectory() as temp, patch.object(m, "APT_DIR", Path(temp)), \
+                patch.object(m, "check_space", return_value=[]), patch.object(m, "new_package_files", files), \
+                patch.object(m.subprocess, "run", return_value=m.subprocess.CompletedProcess([], 0)), \
+                patch.object(m, "simulate", side_effect=[(1, ""), (0, latest.replace("(6", "(3"))]) as solve:
+            policy = {name: {"sources": sources}}
+            args, _, plan, _ = m.extension_solution(["other"], latest, policy, inventory)
+            self.assertEqual([c.args[0] for c in solve.call_args_list], [[f"{name}=4", "other"], [f"{name}=3", "other"]])
+            self.assertEqual(args, [f"{name}=3", "other"])
+            self.assertEqual(plan["upgrade"][name]["to"], "3")
+            sources.clear()
+            sources["1"] = [source]
+            with self.assertRaises(m.Deferred) as caught:
+                m.extension_solution([], latest, policy, inventory)
+            self.assertEqual(caught.exception.reasons[0]["code"], "pg-extension-version")
 
     def test_simulation_is_parsed_into_upgrades_installs_and_removals(self):
         plan = m.parse_plan(SIMULATION + "The following packages have been kept back:\n  foo bar\n")
