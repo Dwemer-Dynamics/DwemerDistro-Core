@@ -2574,15 +2574,32 @@ def downloaded_deb(name, version):
     return next((p for p in (APT_DIR / "archives").glob(stem + "*.deb")), None)
 
 
+EXTENSION_DIR = "/usr/share/postgresql/17/extension/"
+
+
+def installed_extension_files():
+    """Map files to their current packages, including providers that disappear from the new archives."""
+    owners = {}
+    for line in output("dpkg-query", "-S", EXTENSION_DIR + "*").splitlines():
+        package, _, path = line.partition(": ")
+        if path.startswith(EXTENSION_DIR):
+            owners[path[len(EXTENSION_DIR):]] = package.split(":")[0]
+    return owners
+
+
 def new_package_files(plan):
-    """Files of newly installed packages and of upgraded PostgreSQL packages, from the downloaded debs."""
+    """Read new packages and upgrades of database packages or existing extension providers."""
     files = {}
-    for name, change in list(plan["install"].items()) + [(n, c) for n, c in plan["upgrade"].items() if PG_PACKAGE.match(n)]:
+    installed = installed_extension_files()
+    providers = set(installed.values())
+    changes = dict(plan["install"])
+    changes.update((n, c) for n, c in plan["upgrade"].items() if PG_PACKAGE.match(n) or n in providers)
+    for name, change in changes.items():
         deb = downloaded_deb(name, change["to"])
         if deb is None:
             raise ValueError(f"The downloaded package for {name} {change['to']} is missing")
         files[name] = deb_paths(deb)
-    return files
+    return files, installed
 
 
 def package_relations(changes):
@@ -2606,25 +2623,56 @@ def service_files(paths):
     return [p for p in paths if p.startswith("/etc/init.d/") or re.match(r"^/(usr/)?lib/systemd/system/.+\.(service|socket)$", p)]
 
 
-def extension_problems(inventory, plan, files):
-    """Every installed extension version must stay available after the PostgreSQL packages change."""
+def installable_versions(ext, filenames):
+    """Follow directed updates only from versions with a standalone installation script."""
+    prefix = ext + "--"
+    versions, updates = set(), {}
+    for name in filenames:
+        if not name.startswith(prefix) or not name.endswith(".sql"):
+            continue
+        parts = name[len(prefix):-4].split("--")
+        if len(parts) == 1:
+            versions.add(parts[0])
+        elif len(parts) == 2:
+            updates.setdefault(parts[0], set()).add(parts[1])
+    pending = list(versions)
+    while pending:
+        for target in updates.get(pending.pop(), ()):
+            if target not in versions:
+                versions.add(target)
+                pending.append(target)
+    return versions
+
+
+def extension_problems(inventory, plan, files, installed):
+    """Check the remaining files together with their replacements against each database."""
+    changes = {**plan["upgrade"], **plan["install"]}
+    removed = {path: owner for path, owner in installed.items() if owner in changes or owner in plan["remove"]}
+    incoming = {p[len(EXTENSION_DIR):]: name for name, paths in files.items() for p in paths
+                if p.startswith(EXTENSION_DIR)}
+    final = (installed.keys() - removed.keys()) | incoming.keys()
+    affected = {}
+    for name, owner in {**removed, **incoming}.items():
+        if name.endswith((".control", ".sql")):
+            ext = name.partition("--")[0].removesuffix(".control")
+            affected[ext] = owner
+    versions = {}
     problems = []
-    provided = set()
-    for name, paths in files.items():
-        provided.update(p for p in paths if p.startswith("/usr/share/postgresql/17/extension/"))
-    changed = set(plan["upgrade"]) | set(plan["install"])
     for db, rows in inventory["extensions"].items():
         for ext, version, available in rows:
-            script = f"/usr/share/postgresql/17/extension/{ext}--{version}.sql"
-            owner = next((n for n in changed if any(p == f"/usr/share/postgresql/17/extension/{ext}.control"
-                                                    for p in files.get(n, ()))), None)
-            if owner is not None and script not in provided and not any(
-                    re.fullmatch(rf"/usr/share/postgresql/17/extension/{re.escape(ext)}--[^-]+--{re.escape(version)}\.sql", p)
-                    for p in provided):
-                problems.append(reason("pg-extension-version", f"{db}: extension {ext} {version} has no script in the "
-                                                               f"new {owner} package (a downgrade)."))
-            elif owner is None and not available:
-                problems.append(reason("pg-extension-version", f"{db}: extension {ext} {version} is not available."))
+            if ext not in affected:
+                if not available:
+                    problems.append(reason("pg-extension-version", f"{db}: extension {ext} {version} is not available."))
+                continue
+            control = ext + ".control"
+            if ext not in versions:
+                versions[ext] = installable_versions(ext, final) if control in final else set()
+            if version in versions[ext]:
+                continue
+            owner = incoming.get(control) or removed.get(control) or affected[ext]
+            change = f"removing {owner}" if owner in plan["remove"] else f"installing {owner} {changes[owner]['to']}"
+            problems.append(reason("pg-extension-version",
+                                   f"{db}: {change} would make extension {ext} {version} unavailable."))
     return problems
 
 
@@ -2753,7 +2801,7 @@ def rehearse(packages, entries, inventory):
     # Read from the downloaded package; written only by the upgrade, after the recovery copy.
     dkms, module_problems = module_override(plan)
     problems += module_problems
-    files = new_package_files(plan)
+    files, installed = new_package_files(plan)
     new_sonames = {os.path.basename(p) for paths in files.values() for p in paths if p.startswith(LIB_DIRS)}
     owners = system_soname_owners(packages)
     old_files = {name: package_files(name, packages[name]["arch"]) for name in plan["remove"] if name in packages}
@@ -2779,7 +2827,7 @@ def rehearse(packages, entries, inventory):
     problems += new_service_problems(plan, files, php_map)
     problems += origin_problems(plan, feeds)
     problems += vendor_problems(plan, packages, feeds)
-    problems += extension_problems(inventory, plan, files)
+    problems += extension_problems(inventory, plan, files, installed)
     return {"args": args, "plan": plan, "php_map": php_map, "venvs": venvs, "auto_marks": auto_marks,
             "vendors": vendor_keys(entries), "execstack": execstack,
             "obsolete": obsolete_packages(policy), "problems": problems, "dkms_override": dkms,
@@ -3270,6 +3318,11 @@ def transaction(state):
         if drift:
             raise Deferred([reason("plan-changed", "Changed since preflight: " + ", ".join(drift)
                                    + "; cancel and run preflight again.")])
+        # The refreshed solution can select different versions without changing the removal set.
+        files, installed = new_package_files(plan)
+        problems = extension_problems(state["inventory"], plan, files, installed)
+        if problems:
+            raise Deferred(problems)
         if override:
             write_dkms_override(override)
         state["step"] = "dpkg"

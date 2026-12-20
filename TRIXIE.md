@@ -178,9 +178,11 @@ One `full-upgrade` is solved with recommends off: every installed `php8.2-*` and
 - downgrades a package, keeps one back, leaves an installed package newer than Trixie (`apt-ahead-of-trixie`), or leaves an installed PostgreSQL package without a Trixie build that is not older,
 - removes `python3.11` while a venv uses it, or removes the only package shipping a system library that a venv's compiled module loads (bundled wheel libraries are excluded, and a renamed `t64` package that ships the same soname counts as kept),
 - newly installs a package that ships an init script or systemd service, other than the PHP 8.4 counterpart of an installed PHP 8.2 package (`php8.4-fpm` for `php8.2-fpm`; it starts only when the Launcher starts services after `release`),
-- drops an installed extension version: when a new PostgreSQL package ships an extension's control file, it must also ship a script for every installed version of that extension (so pgvector cannot go back),
+- drops an installed extension's control file or leaves its exact version without a standalone install script or a chain of updates starting from one,
 - installs or upgrades a package from anywhere other than the Debian archive or its security archive, except the PGDG-pinned PostgreSQL packages from `trixie-pgdg` (`apt-origin`) and the vendor components checked under [Vendor feeds](#vendor-feeds),
 - needs more free space on `/` and `/var` than the download, the growth APT reports, and a 2 GiB margin.
+
+Core repeats this extension check after refreshing the package lists and downloading the final selection. It uses the database inventory recorded at the fence. A mismatch returns `pg-extension-version` (exit 3) before any package is installed. The Launcher can cancel the fenced upgrade and run preflight again.
 
 Three bounded changes to the request are made before checking, each at most once, then the solution is solved again. All are kept in the plan, so the transaction solves the same request:
 

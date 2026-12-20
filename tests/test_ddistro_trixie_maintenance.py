@@ -854,7 +854,7 @@ class NvidiaModule(unittest.TestCase):
                    patch.object(m, "apt_update"), patch.object(m, "apt_mark", return_value=set(manual)),
                    patch.object(m, "output", side_effect=deb_output()),
                    patch.object(m, "simulate", side_effect=simulate), patch.object(m.subprocess, "run", return_value=done),
-                   patch.object(m, "check_space", return_value=[]), patch.object(m, "new_package_files", return_value={}),
+                   patch.object(m, "check_space", return_value=[]), patch.object(m, "new_package_files", return_value=({}, {})),
                    patch.object(m, "system_soname_owners", return_value={}), patch.object(m, "package_files", return_value=[]),
                    patch.object(m, "package_relations", return_value={}), patch.object(m, "extension_problems", return_value=[]),
                    patch.object(m, "version_lt", return_value=False)]
@@ -900,6 +900,7 @@ class NvidiaModule(unittest.TestCase):
                    patch.object(m, "simulate", return_value=(0, simulation)), patch.object(m, "check_space", return_value=[]),
                    patch.object(m, "output", side_effect=output or deb_output()), patch.object(m, "run", side_effect=run),
                    patch.object(m.subprocess, "run", side_effect=lambda args, **kwargs: run(*args)),
+                   patch.object(m, "installed_extension_files", return_value={}),
                    patch.object(m, "save_state"), patch.object(m.signal, "signal")]
         with contextlib.ExitStack() as stack:
             for p in patches:
@@ -909,7 +910,8 @@ class NvidiaModule(unittest.TestCase):
 
     def test_the_upgrade_writes_the_override_before_dpkg_and_resumes_with_it(self):
         digest = m.hashlib.sha256(json.dumps([[], []]).encode()).hexdigest()
-        state = {"args": [], "plan_digest": digest, "step": "lists", "dkms_override": dict(OVERRIDE)}
+        state = {"args": [], "plan_digest": digest, "step": "lists", "dkms_override": dict(OVERRIDE),
+                 "inventory": {"extensions": {}}}
         commands = self.transaction(state)
         self.assertEqual(commands[0], ("apt-get -o Dir::Etc::sourcelist=" + str(m.APT_DIR / "sources.list"), False))
         self.assertEqual([present for command, present in commands[1:]], [True] * (len(commands) - 1))
@@ -926,9 +928,22 @@ class NvidiaModule(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.transaction(state)
 
+    def test_refreshed_packages_must_support_the_fenced_extension_versions(self):
+        digest = m.hashlib.sha256(json.dumps([[], []]).encode()).hexdigest()
+        extensions = {db: [["vector", "0.8.7", True]] for db in ("dwemer", "postgres")}
+        state = {"args": [], "plan_digest": digest, "step": "lists", "inventory": {"extensions": extensions}}
+        names = ("vector.control", "vector--1.0.0.sql", "vector--0.8.6--0.8.7.sql", "vector--0.8.7--1.0.0.sql")
+        files = {"provider": [m.EXTENSION_DIR + name for name in names]}
+        with patch.object(m, "new_package_files", return_value=(files, {})), self.assertRaises(m.Deferred) as caught:
+            self.transaction(state, simulation="Inst provider [1] (2 stable [amd64])")
+        self.assertEqual([p["code"] for p in caught.exception.reasons], ["pg-extension-version"] * 2)
+        self.assertIn("provider 2", caught.exception.reasons[0]["detail"])
+        self.assertEqual(state["step"], "lists")
+
     def test_the_upgrade_refuses_an_override_that_no_longer_matches(self):
         digest = m.hashlib.sha256(json.dumps([[], []]).encode()).hexdigest()
-        state = {"args": [], "plan_digest": digest, "step": "lists", "dkms_override": dict(OVERRIDE)}
+        state = {"args": [], "plan_digest": digest, "step": "lists", "dkms_override": dict(OVERRIDE),
+                 "inventory": {"extensions": {}}}
         newer = POSTINST.replace("550.163.01", "550.163.02")
         cases = [{"output": deb_output(newer, LISTING.replace("550.163.01", "550.163.02"))},
                  {"simulation": MODULE_UPGRADE.splitlines()[0] + "\n"}]
@@ -1101,12 +1116,29 @@ class Inventory(unittest.TestCase):
 
     def test_extension_versions_must_survive_the_new_packages(self):
         inventory = {"extensions": {"dwemer": [["vector", "0.8.1", True], ["plpgsql", "1.0", True]]}}
-        plan = {"upgrade": {"postgresql-17-pgvector": {}}, "install": {}}
-        root = "/usr/share/postgresql/17/extension/"
-        files = {"postgresql-17-pgvector": [root + "vector.control", root + "vector--0.8.0.sql"]}
-        self.assertEqual([p["code"] for p in m.extension_problems(inventory, plan, files)], ["pg-extension-version"])
-        files["postgresql-17-pgvector"].append(root + "vector--0.8.0--0.8.1.sql")
-        self.assertEqual(m.extension_problems(inventory, plan, files), [])
+        plan = {"upgrade": {"provider": {"to": "2"}}, "install": {}, "remove": {}}
+        installed = {"vector.control": "provider", "vector--0.8.1.sql": "provider"}
+        files = {"provider": [m.EXTENSION_DIR + "vector.control", m.EXTENSION_DIR + "vector--0.8.0.sql"]}
+        self.assertEqual([p["code"] for p in m.extension_problems(inventory, plan, files, installed)],
+                         ["pg-extension-version"])
+        files["provider"].append(m.EXTENSION_DIR + "vector--0.8.0--0.8.1.sql")
+        self.assertEqual(m.extension_problems(inventory, plan, files, installed), [])
+        files["provider"].remove(m.EXTENSION_DIR + "vector.control")
+        self.assertEqual(m.extension_problems(inventory, plan, files, installed)[0]["code"], "pg-extension-version")
+
+    def test_replacing_a_provider_must_keep_the_extension_installable(self):
+        inventory = {"extensions": {"dwemer": [["vector", "0.8.7", True]]}}
+        installed = {"vector.control": "old", "vector--0.8.7.sql": "old"}
+        plan = {"upgrade": {}, "install": {}, "remove": {"old": "1"}}
+        self.assertEqual(m.extension_problems(inventory, plan, {}, installed)[0]["code"], "pg-extension-version")
+        plan["install"]["new"] = {"to": "2"}
+        files = {"new": [m.EXTENSION_DIR + name for name in installed]}
+        self.assertEqual(m.extension_problems(inventory, plan, files, installed), [])
+
+    def test_only_updates_reachable_from_an_install_script_count(self):
+        scripts = ["ext--1.sql", "ext--2--3.sql", "ext--1--2.sql", "ext--3--2.sql",
+                   "ext--4--5.sql", "ext--5--4.sql", "other--4.sql"]
+        self.assertEqual(m.installable_versions("ext", scripts), {"1", "2", "3"})
 
     def test_php_settings_carry_only_explicit_known_changed_values(self):
         previous = {"memory_limit": "16384M", "upload_max_filesize": "20G", "session.sid_length": "26",
