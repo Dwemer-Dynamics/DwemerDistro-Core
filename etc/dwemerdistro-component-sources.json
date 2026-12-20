@@ -13,6 +13,13 @@
       "root": "/home/dwemer/xtts-api-server",
       "manifest_sha256": "379bc8f2e3e45728ac2e44326e440c188a00de9817db7cd8895250c8b4bbcad2"
     },
+    "minimev2": {
+      "autostart": true,
+      "repo": "https://github.com/Dwemer-Dynamics/minimev2",
+      "commit": "aff8d6fad459674d21c289324a797e3464a01362",
+      "root": "/home/dwemer/minimev2",
+      "manifest_sha256": "113a41ae7dd4d1fb01fc875cf26d2852eaa8e3918767c4c1036d09656f081d36"
+    },
     "minime": {
       "repo": "https://github.com/Dwemer-Dynamics/minime-t5",
       "commit": "4a8409f7520cbb36d08651f2e39a3c71ed6c1c46",

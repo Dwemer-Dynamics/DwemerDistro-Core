@@ -310,6 +310,11 @@ for managed_product_line in "${MANAGED_PRODUCTS[@]}"; do
   fi
 done
 
+# Managed services opt in through the pinned component sources.
+if [ -x /usr/local/bin/ddistro_component ]; then
+    /usr/local/bin/ddistro_component startup </dev/null 2>&1 | logger -t dwemerdistro-components &
+fi
+
 if [ -f  "/home/dwemer/minime-t5/start.sh" ]; then
 	echo -ne  "Starting Minime-T5/TXT2VEC service "
 	su dwemer -c /home/dwemer/minime-t5/start.sh
