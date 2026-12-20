@@ -1,0 +1,229 @@
+#!/usr/bin/python3
+"""Install and control the optional loopback-only ComfyUI service as dwemer."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+HOME = Path.home()
+ROOT = HOME / "ComfyUI"
+APP = ROOT / "app"
+PYTHON = ROOT / "venv/bin/python"
+PIN = "81ede5430d11d1b4020e8bf0d84fbf990896696e"  # ComfyUI v0.49.0
+PID = ROOT / ".pid"
+PACK = ROOT / ".klein"
+LICENSE = "https://huggingface.co/black-forest-labs/FLUX.2-klein-9b-fp8"
+MODELS = [
+    ("diffusion_models/flux-2-klein-9b-fp8.safetensors", 9433061528,
+     "865ba09f5b4c3cbd3468a4bd3acb9fcb2f8740c54317482f0bcd4ed1d3655cee"),
+    ("text_encoders/qwen_3_8b_fp8mixed.safetensors", 8664848742,
+     "abad16806e0cbabc54e0325d6565847443fe396d5f0be38bb3cd3fe75a1201d6"),
+    ("vae/flux2-vae.safetensors", 336211292,
+     "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3"),
+]
+
+
+def run(*args):
+    subprocess.run(args, check=True, cwd=ROOT)
+
+
+def owned_pid():
+    try:
+        pid = int(PID.read_text())
+        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        if args[:2] == [bytes(PYTHON), bytes(APP / "main.py")]:
+            return pid
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def stop():
+    pid = owned_pid()
+    if pid:
+        # The command line can disappear before CUDA and the listening socket are released.
+        try:
+            fd = os.pidfd_open(pid)
+            try:
+                if owned_pid() == pid:
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                if not select.select([fd], [], [], 30)[0]:
+                    sys.exit("ComfyUI is still stopping. Try again later.")
+            finally:
+                os.close(fd)
+        except ProcessLookupError:
+            pass
+    PID.unlink(missing_ok=True)
+
+
+def api(path):
+    with urllib.request.urlopen("http://127.0.0.1:8188/" + path, timeout=5) as response:
+        return json.load(response)
+
+
+def start():
+    if owned_pid():
+        return
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", 8188))
+        except OSError:
+            sys.exit("Port 8188 is in use. Stop the other service and try again.")
+    with (ROOT / "server.log").open("ab") as log:
+        proc = subprocess.Popen([PYTHON, APP / "main.py", "--listen", "127.0.0.1",
+                                 "--port", "8188", "--base-directory", ROOT, "--disable-auto-launch"],
+                                cwd=APP, start_new_session=True, stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=log)
+    PID.write_text(str(proc.pid))
+    for _ in range(180):
+        if proc.poll() is not None:
+            break
+        try:
+            if api("system_stats").get("devices"):
+                print("ComfyUI is ready on http://127.0.0.1:8188")
+                return
+        except (OSError, ValueError):
+            pass
+        time.sleep(1)
+    stop()
+    sys.exit("ComfyUI did not start. See ~/ComfyUI/server.log.")
+
+
+def verify(path, size, digest):
+    if path.stat().st_size != size:
+        return False
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == digest
+
+
+def models():
+    for name, size, digest in MODELS:
+        path = ROOT / "models" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            if not verify(path, size, digest):
+                sys.exit(f"Existing model differs. Move it aside and retry: {path}")
+            continue
+        repo, revision = "Comfy-Org/Flux-2-Klein-9B", "1138ce884c8e977cdacacbe779784fec4426bb3f"
+        filename = "split_files/" + name
+        if name.startswith("diffusion_models/"):
+            token = HOME / ".cache/huggingface/token"
+            if not token.is_file() or not token.stat().st_size:
+                sys.exit("Save a Hugging Face token and request access at " + LICENSE)
+            repo, revision = "black-forest-labs/FLUX.2-klein-9b-fp8", "4d7225e69b516f7dc74779d1f6602abbe6ab4647"
+            filename = path.name
+        staging = ROOT / ".downloads"
+        partial = staging / filename
+        if not partial.exists():
+            if shutil.disk_usage(ROOT).free < size:
+                sys.exit(f"Not enough disk space for {name}.")
+            print(f"Downloading {name} ({size / 1e9:.2f} GB)", flush=True)
+            # The environment's Hub client reads the saved token and resumes interrupted transfers.
+            result = subprocess.run([ROOT / "venv/bin/hf", "download", repo, filename,
+                                     "--revision", revision, "--local-dir", staging],
+                                    env={**os.environ, "HF_HUB_DISABLE_PROGRESS_BARS": "0",
+                                         "HF_HUB_DISABLE_TELEMETRY": "1"})
+            if result.returncode:
+                sys.exit("Download failed. Check your connection and model access at " + LICENSE)
+        print("Verifying", name, flush=True)
+        if not verify(partial, size, digest):
+            partial.unlink()
+            sys.exit(f"Checksum failed for {name}. Retry the download.")
+        partial.replace(path)
+    PACK.touch()
+
+
+def install(mode):
+    if mode not in ("base", "klein", "keep"):
+        sys.exit("Choose base, klein or keep.")
+    stop()
+    print("Preparing ComfyUI", flush=True)
+    if not APP.exists():
+        run("git", "init", APP)
+        run("git", "-C", APP, "remote", "add", "origin", "https://github.com/Comfy-Org/ComfyUI.git")
+    run("git", "-C", APP, "fetch", "--depth=1", "origin", PIN)
+    run("git", "-C", APP, "checkout", "--detach", PIN)
+    print("Installing Python dependencies", flush=True)
+    run("python3", "-m", "venv", ROOT / "venv")
+    run(PYTHON, "-m", "pip", "install", "--index-url", "https://download.pytorch.org/whl/cu128",
+        "torch==2.9.1", "torchvision==0.24.1")
+    run(PYTHON, "-m", "pip", "install", "-r", APP / "requirements.txt")
+    print("Checking NVIDIA GPU", flush=True)
+    run(PYTHON, "-c", "import torch, sys; torch.cuda.is_available() or sys.exit('NVIDIA CUDA unavailable')")
+    if mode == "klein":
+        models()
+    (ROOT / ".installed").write_text(PIN)
+
+
+def check():
+    if not owned_pid():
+        sys.exit("Start ComfyUI first.")
+    if not any(d.get("type") == "cuda" for d in api("system_stats")["devices"]):
+        sys.exit("No CUDA device available.")
+    print("ComfyUI API and NVIDIA GPU ready.")
+    if PACK.exists():
+        nodes = api("object_info")
+        required = "CFGGuider CLIPLoader CLIPTextEncode ConditioningZeroOut EmptyFlux2LatentImage Flux2Scheduler GetImageSize ImageScaleToTotalPixels KSamplerSelect LoadImage RandomNoise ReferenceLatent SamplerCustomAdvanced SaveImage UNETLoader VAEDecode VAEEncode VAELoader"
+        missing = set(required.split()) - nodes.keys()
+        if missing:
+            sys.exit("Missing nodes: " + ", ".join(sorted(missing)))
+        for (name, size, _), (node, field) in zip(MODELS, [
+                ("UNETLoader", "unet_name"), ("CLIPLoader", "clip_name"), ("VAELoader", "vae_name")]):
+            path = ROOT / "models" / name
+            if not path.exists() or path.stat().st_size != size or path.name not in nodes[node]["input"]["required"][field][0]:
+                sys.exit("Missing model: " + name)
+        print("FLUX.2 Klein models and nodes ready.")
+
+
+def main(action, mode="keep", startup="keep"):
+    if os.getuid() == 0:
+        sys.exit("Run as dwemer.")
+    if ROOT.is_symlink() or (ROOT.exists() and not (ROOT / ".dwemerdistro").is_file()):
+        sys.exit("No managed installation here. An existing ComfyUI folder must be moved first.")
+    if action == "install":
+        ROOT.mkdir(exist_ok=True)
+        (ROOT / ".dwemerdistro").touch()
+    with (ROOT / ".lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        enabled = ROOT / ".enabled"
+        if action == "install":
+            install(mode)
+            action = startup
+        if action == "enable":
+            enabled.touch()
+        elif action == "disable":
+            stop()
+            enabled.unlink(missing_ok=True)
+        elif action == "restart":
+            stop()
+            start()
+        elif action == "uninstall":
+            stop()
+            enabled.unlink(missing_ok=True)
+            (ROOT / ".installed").unlink(missing_ok=True)
+            for folder in (APP, ROOT / "venv"):
+                if folder.exists():
+                    shutil.rmtree(folder)
+        elif action != "keep":
+            {"start": start, "stop": stop, "check": check, "models": models}[action]()
+
+
+if __name__ == "__main__":
+    try:
+        main(*sys.argv[1:])
+    except BlockingIOError:
+        sys.exit("[ComfyUI] ERROR: Another ComfyUI operation is running.")
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        sys.exit(f"[ComfyUI] ERROR: {exc}")
+    except SystemExit as exc:
+        sys.exit(f"[ComfyUI] ERROR: {exc}")

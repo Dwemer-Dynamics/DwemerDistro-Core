@@ -11,7 +11,7 @@
 # installed component still needs them. Nothing asks for input; the launcher confirms first.
 set -euo pipefail
 
-COMPONENTS=" higgs audiocpp dotnet cuda "
+COMPONENTS=" comfyui higgs audiocpp dotnet cuda "
 HOME_DIR=/home/dwemer
 LOCK_PATH=/run/lock/dwemerdistro-components.lock
 
@@ -25,9 +25,8 @@ case "${1:-}" in
         case "$COMPONENTS" in *" $2 "*) exit 0 ;; *) exit 1 ;; esac
         ;;
     keeps)
-        # No component here keeps data a reinstall reuses; the launcher asks the keep-data question only when this
-        # prints something, and --keep-data stays accepted for launchers that pass it.
         [ $# -eq 2 ] || usage
+        if [ "$2" = comfyui ]; then echo 'models, workflows, settings and images'; fi
         exit 0
         ;;
 esac
@@ -90,6 +89,11 @@ purge_only() {
 }
 
 case "$component" in
+    comfyui)
+        runuser -u dwemer -- /usr/local/bin/ddistro_comfyui uninstall
+        if [ "${2:-}" != --keep-data ]; then remove_home_folder "$HOME_DIR/ComfyUI"; fi
+        log "ComfyUI is uninstalled."
+        ;;
     higgs)
         root="$HOME_DIR/higgs-tts"
         [ -e "$root" ] || { log "Higgs TTS 3 is not installed."; exit 0; }
