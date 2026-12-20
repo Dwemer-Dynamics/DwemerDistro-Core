@@ -30,15 +30,15 @@ case "${1:-}" in
         ;;
 esac
 
-CODEX_URL="https://github.com/openai/codex/releases/download/rust-v0.163.0/codex-x86_64-unknown-linux-musl.tar.gz"
-ARCHIVE_SHA256="beb339e8ecd9ba057a6bb2dc81ad8ca474812edfbf0fc5056ca818797648dde4"
+CODEX_URL="https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-x86_64-unknown-linux-musl.tar.gz"
+ARCHIVE_SHA256="8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74"
 BINARY_NAME="codex-x86_64-unknown-linux-musl"
-BINARY_SHA256="399ff69c431c066e40de318fba45c2b07f45a76b19939d247ee4828fc70c4215"
-# Code-mode companion from the same release; Codex 0.163.0 has no in-process code-mode runner.
-HOST_URL="https://github.com/openai/codex/releases/download/rust-v0.163.0/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz"
-HOST_ARCHIVE_SHA256="314263128ba6592e7e807c265deeaf928a692b72dcbfeb5e0b20c9423b703529"
+BINARY_SHA256="edfc602904a8b44824d8741ee1c38574ba880734157e17181de72aa56deac316"
+# Code-mode companion from the same release; Codex 0.179.0 has no in-process code-mode runner.
+HOST_URL="https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz"
+HOST_ARCHIVE_SHA256="38d6eed0a9bd7c7aad9d038c9a9c3bad36edf669b9523aec4723abef11b3763a"
 HOST_BINARY_NAME="codex-code-mode-host-x86_64-unknown-linux-musl"
-HOST_BINARY_SHA256="8724d73ec190536233ab4628d24a071bfbcf27e5124f08fe35129f26fe48b916"
+HOST_BINARY_SHA256="f7d8d2508f4c757b712ba736579b95d3249b602245136760cd95770cd21d9fec"
 HOST_INSTALLED_NAME="codex-code-mode-host"
 RUNTIME_ROOT="/opt/dwemerdistro-agent"
 RUNTIME_DIR="$RUNTIME_ROOT/runtime"

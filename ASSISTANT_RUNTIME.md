@@ -22,15 +22,15 @@ ddistro_agent home-config [--repair --sha256 HASH]   # root; account-home config
 
 | Item | Value |
 |---|---|
-| Release | `rust-v0.163.0` (`codex-cli 0.163.0`) |
-| Archive | `https://github.com/openai/codex/releases/download/rust-v0.163.0/codex-x86_64-unknown-linux-musl.tar.gz` |
-| Archive SHA256 | `beb339e8ecd9ba057a6bb2dc81ad8ca474812edfbf0fc5056ca818797648dde4` |
-| Binary SHA256 | `399ff69c431c066e40de318fba45c2b07f45a76b19939d247ee4828fc70c4215` |
+| Release | `rust-v0.179.0` (`codex-cli 0.179.0`) |
+| Archive | `https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-x86_64-unknown-linux-musl.tar.gz` |
+| Archive SHA256 | `8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74` |
+| Binary SHA256 | `edfc602904a8b44824d8741ee1c38574ba880734157e17181de72aa56deac316` |
 | Installed binary | `/opt/dwemerdistro-agent/runtime/codex-x86_64-unknown-linux-musl` (root, `0755`) |
 | Helper links | `/opt/dwemerdistro-agent/runtime/bin/{codex,codex-linux-sandbox}` -> `../codex-x86_64-unknown-linux-musl` |
-| Code-mode host archive | `https://github.com/openai/codex/releases/download/rust-v0.163.0/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz` |
-| Host archive SHA256 | `314263128ba6592e7e807c265deeaf928a692b72dcbfeb5e0b20c9423b703529` |
-| Host binary SHA256 | `8724d73ec190536233ab4628d24a071bfbcf27e5124f08fe35129f26fe48b916` |
+| Code-mode host archive | `https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz` |
+| Host archive SHA256 | `38d6eed0a9bd7c7aad9d038c9a9c3bad36edf669b9523aec4723abef11b3763a` |
+| Host binary SHA256 | `f7d8d2508f4c757b712ba736579b95d3249b602245136760cd95770cd21d9fec` |
 | Installed host | `/opt/dwemerdistro-agent/runtime/codex-code-mode-host` (root, `0755`) |
 
 The installer requires root and x86_64. For each archive it checks the archive hash before
@@ -39,7 +39,7 @@ binary hash, and installs atomically. Rerunning it changes nothing when both bin
 already match; installing either one removes the attestation.
 
 The code-mode host is the official companion from the same release. Models whose metadata
-selects `code_mode_only` run every tool through it, and Codex 0.163.0 has no in-process
+selects `code_mode_only` run every tool through it, and Codex 0.179.0 has no in-process
 code-mode runner: `features.code_mode_host = false` selects a disabled provider, and only
 `code_mode` (not `code_mode_only`) falls back to direct tools. Without the host such a model
 cannot run any tool (`failed to spawn code-mode host .../codex-code-mode-host`). The App
