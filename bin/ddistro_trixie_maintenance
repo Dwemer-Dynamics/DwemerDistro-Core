@@ -195,6 +195,7 @@ PREVIOUS_VENDORS = {**VENDORS, "nvidia-cuda": {**VENDORS["nvidia-cuda"], "packag
 VENDOR_KEYRINGS = Path("/etc/apt/keyrings")
 # Read before preferences.d/stable, so its general pins win over the 900 Trixie release pin.
 VENDOR_PINS_NAME = "dwemerdistro-vendors"
+EXTENSION_PINS_NAME = "dwemerdistro-extensions"
 # CUDA homes (/usr/local/cuda-12.8) and the alternatives links that select them stay as they are.
 CUDA_PARENT = Path("/usr/local")
 # The only packages the private APT policy lets PGDG supply; everything else comes from Debian.
@@ -749,21 +750,28 @@ def vendor_pin_file(vendors, specs=VENDORS):
             "# user-space components, never a GPU driver, compat library or kernel module.\n" + vendor_pins(vendors, specs))
 
 
-def trixie_preference_problems(vendors=()):
-    """After the cutover only the normalized Trixie pins (or none) may remain, plus the vendor pins
-    when vendor feeds were migrated."""
+def extension_pin_file(selected):
+    """Prefer only the rehearsed builds over the normal 950 priority, without forcing downgrades."""
+    return ("# DwemerDistro keeps these extension builds until their replacements are verified.\n"
+            + "\n".join(f"Package: {name}\nPin: version {version}\nPin-Priority: 990\n"
+                        for name, version in sorted(selected.items())))
+
+
+def trixie_preference_problems(vendors=(), selected=None):
+    """Only the stock release pins and the exact files required by this upgrade are allowed."""
     entries = preference_entries()
     stock = APT_PREFERENCES[1] / STOCK_PREFERENCES
     expected = {stock: {TRIXIE_PREFERENCES}}
     if vendors:
         expected[APT_PREFERENCES[1] / VENDOR_PINS_NAME] = {vendor_pin_file(vendors),
                                                            vendor_pin_file(vendors, PREVIOUS_VENDORS)}
-    if all(path in expected and not path.is_symlink() and path.is_file()
-           and path.read_text(errors="replace") in expected[path] for path in entries) \
-            and (not vendors or APT_PREFERENCES[1] / VENDOR_PINS_NAME in entries):
+    if selected:
+        expected[APT_PREFERENCES[1] / EXTENSION_PINS_NAME] = {extension_pin_file(selected)}
+    required = expected.keys() - {stock}
+    if required.issubset(entries) and all(path in expected and not path.is_symlink() and path.is_file()
+                                         and path.read_text(errors="replace") in expected[path] for path in entries):
         return []
-    return [reason("apt-preferences", f"{', '.join(map(str, entries)) or 'Nothing'} pins other than the Debian 13 "
-                                      "release and vendor pins.")]
+    return [reason("apt-preferences", f"{', '.join(map(str, entries)) or 'Nothing'} does not match the planned package pins.")]
 
 
 def wsl_boot_problems(text):
@@ -2574,15 +2582,32 @@ def downloaded_deb(name, version):
     return next((p for p in (APT_DIR / "archives").glob(stem + "*.deb")), None)
 
 
+EXTENSION_DIR = "/usr/share/postgresql/17/extension/"
+
+
+def installed_extension_files():
+    """Map files to their current packages, including providers that disappear from the new archives."""
+    owners = {}
+    for line in output("dpkg-query", "-S", EXTENSION_DIR + "*").splitlines():
+        package, _, path = line.partition(": ")
+        if path.startswith(EXTENSION_DIR):
+            owners[path[len(EXTENSION_DIR):]] = package.split(":")[0]
+    return owners
+
+
 def new_package_files(plan):
-    """Files of newly installed packages and of upgraded PostgreSQL packages, from the downloaded debs."""
+    """Read new packages and upgrades of database packages or existing extension providers."""
     files = {}
-    for name, change in list(plan["install"].items()) + [(n, c) for n, c in plan["upgrade"].items() if PG_PACKAGE.match(n)]:
+    installed = installed_extension_files()
+    providers = set(installed.values())
+    changes = dict(plan["install"])
+    changes.update((n, c) for n, c in plan["upgrade"].items() if PG_PACKAGE.match(n) or n in providers)
+    for name, change in changes.items():
         deb = downloaded_deb(name, change["to"])
         if deb is None:
             raise ValueError(f"The downloaded package for {name} {change['to']} is missing")
         files[name] = deb_paths(deb)
-    return files
+    return files, installed
 
 
 def package_relations(changes):
@@ -2606,25 +2631,58 @@ def service_files(paths):
     return [p for p in paths if p.startswith("/etc/init.d/") or re.match(r"^/(usr/)?lib/systemd/system/.+\.(service|socket)$", p)]
 
 
-def extension_problems(inventory, plan, files):
-    """Every installed extension version must stay available after the PostgreSQL packages change."""
+def installable_versions(ext, filenames):
+    """Follow directed updates only from versions with a standalone installation script."""
+    prefix = ext + "--"
+    versions, updates = set(), {}
+    for name in filenames:
+        if not name.startswith(prefix) or not name.endswith(".sql"):
+            continue
+        parts = name[len(prefix):-4].split("--")
+        if len(parts) == 1:
+            versions.add(parts[0])
+        elif len(parts) == 2:
+            updates.setdefault(parts[0], set()).add(parts[1])
+    pending = list(versions)
+    while pending:
+        for target in updates.get(pending.pop(), ()):
+            if target not in versions:
+                versions.add(target)
+                pending.append(target)
+    return versions
+
+
+def extension_problems(inventory, plan, files, installed, incompatible=None):
+    """Check the remaining files together with their replacements against each database."""
+    changes = {**plan["upgrade"], **plan["install"]}
+    removed = {path: owner for path, owner in installed.items() if owner in changes or owner in plan["remove"]}
+    incoming = {p[len(EXTENSION_DIR):]: name for name, paths in files.items() for p in paths
+                if p.startswith(EXTENSION_DIR)}
+    final = (installed.keys() - removed.keys()) | incoming.keys()
+    affected = {}
+    for name, owner in {**removed, **incoming}.items():
+        if name.endswith((".control", ".sql")):
+            ext = name.partition("--")[0].removesuffix(".control")
+            affected[ext] = owner
+    versions = {}
     problems = []
-    provided = set()
-    for name, paths in files.items():
-        provided.update(p for p in paths if p.startswith("/usr/share/postgresql/17/extension/"))
-    changed = set(plan["upgrade"]) | set(plan["install"])
     for db, rows in inventory["extensions"].items():
         for ext, version, available in rows:
-            script = f"/usr/share/postgresql/17/extension/{ext}--{version}.sql"
-            owner = next((n for n in changed if any(p == f"/usr/share/postgresql/17/extension/{ext}.control"
-                                                    for p in files.get(n, ()))), None)
-            if owner is not None and script not in provided and not any(
-                    re.fullmatch(rf"/usr/share/postgresql/17/extension/{re.escape(ext)}--[^-]+--{re.escape(version)}\.sql", p)
-                    for p in provided):
-                problems.append(reason("pg-extension-version", f"{db}: extension {ext} {version} has no script in the "
-                                                               f"new {owner} package (a downgrade)."))
-            elif owner is None and not available:
-                problems.append(reason("pg-extension-version", f"{db}: extension {ext} {version} is not available."))
+            if ext not in affected:
+                if not available:
+                    problems.append(reason("pg-extension-version", f"{db}: extension {ext} {version} is not available."))
+                continue
+            control = ext + ".control"
+            if ext not in versions:
+                versions[ext] = installable_versions(ext, final) if control in final else set()
+            if version in versions[ext]:
+                continue
+            owner = incoming.get(control) or removed.get(control) or affected[ext]
+            if incompatible is not None and installed.get(control) == owner and owner in plan["upgrade"]:
+                incompatible.add(owner)
+            change = f"removing {owner}" if owner in plan["remove"] else f"installing {owner} {changes[owner]['to']}"
+            problems.append(reason("pg-extension-version",
+                                   f"{db}: {change} would make extension {ext} {version} unavailable."))
     return problems
 
 
@@ -2704,6 +2762,60 @@ def check_space(text):
     return []
 
 
+def extension_selections(args):
+    """Exact requests travel in the existing plan digest and the resumable transaction arguments."""
+    return dict(arg.split("=", 1) for arg in args if "=" in arg)
+
+
+def trusted_extension_build(sources):
+    """Only the signed target feed may supply the selected build, even after a list refresh."""
+    target = [f"https://{PGDG_HOST}{PGDG_PATH}", f"{TARGET}-pgdg/main", "amd64", "Packages"]
+    return bool(sources) and all(line.split()[1:] == target for line in sources)
+
+
+def extension_solution(args, text, policy, inventory):
+    """Retry failed extension providers in descending policy-table order, with no package downgrades."""
+    while True:
+        plan = parse_plan(text)
+        space = check_space(text)
+        if space:
+            raise Deferred(space)
+        download = subprocess.run(apt_command("-y", "--download-only", "full-upgrade", *args), env=apt_env(),
+                                  stdout=log, stderr=log)
+        if download.returncode:
+            raise ValueError("Downloading the Trixie packages failed; retry preflight when the network is available")
+        files, installed = new_package_files(plan)
+        incompatible = set()
+        problems = extension_problems(inventory, plan, files, installed, incompatible)
+        if not problems:
+            return args, text, plan, files
+        if not incompatible:
+            raise Deferred(problems)
+
+        # Only switch an installed extension package, never the database engine or a new provider.
+        name = min(incompatible)
+        if not PG_PACKAGE.fullmatch(name) or "-17-" not in name:
+            raise Deferred(problems)
+        change = plan["upgrade"][name]
+        for version, sources in policy.get(name, {}).get("sources", {}).items():
+            if not trusted_extension_build(sources) or not version_lt(change["from"], version) \
+                    or not version_lt(version, change["to"]):
+                continue
+            trial = [f"{name}={version}"] + [a for a in args if a.split("=")[0] != name]
+            error, solution = simulate(trial)
+            candidate = parse_plan(solution)
+            if error or candidate["kept_back"] or candidate["remove"] != plan["remove"]:
+                continue
+            if any(candidate["upgrade"].get(n, {}).get("to") != v for n, v in extension_selections(trial).items()):
+                continue
+            note(f"Rehearsing {name} {version} to retain the installed extension versions")
+            args, text = trial, solution
+            (APT_DIR / "simulation.txt").write_text(text)
+            break
+        else:
+            raise Deferred(problems)
+
+
 def rehearse(packages, entries, inventory):
     """Refresh the signed Trixie lists, solve the whole transaction, download it and check it."""
     php_map, php_problems = php_inventory(packages)
@@ -2732,28 +2844,24 @@ def rehearse(packages, entries, inventory):
             break
         note(f"rehearsing again with {' '.join(added)}")
         args = [a for a in args + added if not a.endswith("-")] + [a for a in args + added if a.endswith("-")]
-    # Requested only to satisfy dependencies: after the upgrade they keep the automatic mark they
-    # had (or, for the relay, would have had).
-    auto_marks = sorted(name for name in args if name == RELAY_MTA or name in packages and name not in manual
-                        and packages[name]["source"] == CUDA_SOURCE)
     policy_text = subprocess.run(["apt-cache", *apt_options(), "policy", *sorted(packages)], env=apt_env(),
                                  stdout=subprocess.PIPE, stderr=log).stdout.decode(errors="replace")
     policy = parse_policy(policy_text)
+    args, text, plan, files = extension_solution(args, text, policy, inventory)
+    # Explicit requests must not promote an automatic dependency to a manual install.
+    auto_marks = sorted(name for name in args if name == RELAY_MTA or name in packages and name not in manual
+                        and packages[name]["source"] == CUDA_SOURCE)
+    auto_marks += sorted(extension_selections(args).keys() - manual)
     feeds = {}
     if vendor_keys(entries) or agnostic_feeds(entries, packages):
         changed = sorted(set(plan["install"]) | set(plan["upgrade"]))
         feeds = plan_feeds(plan, parse_policy(subprocess.run(
             ["apt-cache", *apt_options(), "policy", *changed], env=apt_env(), stdout=subprocess.PIPE,
             stderr=log).stdout.decode(errors="replace"))) if changed else {}
-    problems = php_problems + check_space(text)
-    download = subprocess.run(apt_command("-y", "--download-only", "full-upgrade", *args), env=apt_env(),
-                              stdout=log, stderr=log)
-    if download.returncode:
-        raise ValueError("Downloading the Trixie packages failed; retry preflight when the network is available")
+    problems = list(php_problems)
     # Read from the downloaded package; written only by the upgrade, after the recovery copy.
     dkms, module_problems = module_override(plan)
     problems += module_problems
-    files = new_package_files(plan)
     new_sonames = {os.path.basename(p) for paths in files.values() for p in paths if p.startswith(LIB_DIRS)}
     owners = system_soname_owners(packages)
     old_files = {name: package_files(name, packages[name]["arch"]) for name in plan["remove"] if name in packages}
@@ -2779,7 +2887,6 @@ def rehearse(packages, entries, inventory):
     problems += new_service_problems(plan, files, php_map)
     problems += origin_problems(plan, feeds)
     problems += vendor_problems(plan, packages, feeds)
-    problems += extension_problems(inventory, plan, files)
     return {"args": args, "plan": plan, "php_map": php_map, "venvs": venvs, "auto_marks": auto_marks,
             "vendors": vendor_keys(entries), "execstack": execstack,
             "obsolete": obsolete_packages(policy), "problems": problems, "dkms_override": dkms,
@@ -3260,6 +3367,13 @@ def transaction(state):
                                          "cancel and run preflight again.")
         if returncode or digest != state["plan_digest"] or plan["kept_back"] or check_space(text):
             raise Deferred([changed])
+        selected = extension_selections(state["args"])
+        if selected:
+            policy = parse_policy(output("apt-cache", *apt_options(), "policy", *sorted(selected), env=apt_env()))
+            for name, version in selected.items():
+                sources = policy.get(name, {}).get("sources", {}).get(version, [])
+                if plan["upgrade"].get(name, {}).get("to") != version or not trusted_extension_build(sources):
+                    raise Deferred([changed])
         run(*apt_command("-y", "--download-only", "full-upgrade", *state["args"]), env=apt_env())
         # The refreshed module package must still build the module version preflight planned to skip
         # on the same WSL kernel, and no other override may have appeared since.
@@ -3270,6 +3384,11 @@ def transaction(state):
         if drift:
             raise Deferred([reason("plan-changed", "Changed since preflight: " + ", ".join(drift)
                                    + "; cancel and run preflight again.")])
+        # The refreshed solution can select different versions without changing the removal set.
+        files, installed = new_package_files(plan)
+        problems = extension_problems(state["inventory"], plan, files, installed)
+        if problems:
+            raise Deferred(problems)
         if override:
             write_dkms_override(override)
         state["step"] = "dpkg"
@@ -3422,6 +3541,22 @@ def persist_vendor_preferences(state):
     return [str(path)]
 
 
+def persist_extension_preferences(state):
+    """Protect fallback builds before switching feeds. Never replace an unrelated file on resume."""
+    selected = extension_selections(state["args"])
+    if not selected:
+        return []
+    path = APT_PREFERENCES[1] / EXTENSION_PINS_NAME
+    text = extension_pin_file(selected)
+    if path.is_symlink() or path.exists():
+        if path.is_symlink() or not path.is_file() or path.read_text() != text:
+            raise ValueError(f"Unexpected package preferences at {path}")
+    else:
+        path.parent.mkdir(mode=0o755, exist_ok=True)
+        atomic(path, text, 0o644)
+    return [str(path)]
+
+
 def cuda_layout(parent=CUDA_PARENT):
     """/usr/local/cuda* -> [link, resolved path] for links, "dir" for directories."""
     layout = {}
@@ -3442,6 +3577,7 @@ def post_upgrade(state):
     keep_manual_marks(state)
     # Pins first, so no system APT run ever sees a migrated vendor feed without them.
     state["preferences_changed"] = persist_preferences(state) + persist_vendor_preferences(state)
+    state["preferences_changed"] += persist_extension_preferences(state)
     state["sources_changed"] = persist_sources()
     refreshed = subprocess.run(["apt-get", "update", "-o", "Acquire::Retries=3"], env=apt_env(), stdout=log, stderr=log)
     state["system_lists_refreshed"] = refreshed.returncode == 0
@@ -3575,7 +3711,13 @@ def verify():
         return {"result": "current", "next": ""}
     standalone = journaled_standalone(state)
     # From verified it runs again in full, still fenced, and records a fresh verification.
-    problems = source_problems(apt_sources()) + trixie_preference_problems(state.get("vendors", []))
+    selected = extension_selections(state.get("args", []))
+    problems = source_problems(apt_sources()) + trixie_preference_problems(state.get("vendors", []), selected)
+    if selected:
+        installed = installed_packages()
+        for name, version in selected.items():
+            if installed.get(name, {}).get("version") != version or installed[name]["status"] != "ii":
+                problems.append(reason("pg-extension-version", f"Expected {name} {version} to be installed."))
     if state.get("cuda_layout") is not None and cuda_layout() != state["cuda_layout"]:
         problems.append(reason("cuda-layout", "The CUDA homes or links under /usr/local changed."))
     stop_private_pg17()
