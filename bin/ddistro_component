@@ -4,6 +4,7 @@
   ddistro_component install|update|repair <id> [--mode MODE]   (root)
   ddistro_component uninstall <id> [--remove-data]             (root)
   ddistro_component enable|disable <id>                        (root; disable also stops it)
+  ddistro_component startup                                    (root; start enabled managed services)
   ddistro_component modes <id>                                 (any user; JSON)
   ddistro_component status [<id>]                              (any user; JSON)
   ddistro_component supports <id> | managed <id>               (any user; exit status)
@@ -149,7 +150,9 @@ def validate_sources(data):
         label = f"Component source {component_id}"
         if not ID.match(component_id):
             fail(f"{label} has an invalid id.")
-        require_keys(entry, label, ("repo", "commit", "root", "manifest_sha256"))
+        require_keys(entry, label, ("repo", "commit", "root", "manifest_sha256"), ("autostart",))
+        if not isinstance(entry.get("autostart", False), bool):
+            fail(f"{label} autostart must be a boolean.")
         if not REPO.match(entry["repo"]) or not COMMIT.match(entry["commit"]):
             fail(f"{label} needs a Dwemer-Dynamics GitHub repo and a full commit.")
         if not ROOT.match(entry["root"]) or not SHA256.match(entry["manifest_sha256"]):
@@ -1019,6 +1022,25 @@ def status(component_id=None):
 # ---------------------------------------------------------------- entry point
 
 
+def start_enabled_services():
+    """Start opted-in services without enabling disabled installs or starting legacy services twice."""
+    for component_id, entry in sources().items():
+        if not entry.get("autostart"):
+            continue
+        root = entry["root"]
+        try:
+            receipt = read_receipt(component_id)
+            if not receipt or receipt["state"] != "ready" or receipt.get("root") != root:
+                continue
+            if os.path.exists(inside(root, DISABLED_FLAG)) or not os.access(inside(root, "start.sh"), os.X_OK):
+                continue
+            if not component_pids(root, receipt["venv"]):
+                log(f"Starting {component_id}")
+                start_service(root)
+        except (ComponentError, KeyError, OSError) as error:
+            log(f"Could not start {component_id}: {error}")
+
+
 def stop_requested(signum, frame):
     """SIGTERM (the launcher's Stop) unwinds like Ctrl+C, so an install restores its previous receipt."""
     raise KeyboardInterrupt
@@ -1049,20 +1071,28 @@ def main(argv):
         if command == "supports":
             return 0 if args[0] in sources() else 1
         return 0 if args[0] in sources() and read_receipt(args[0]) is not None else 1
-    if command not in ("install", "update", "repair", "uninstall", "enable", "disable"):
+    if command not in ("install", "update", "repair", "uninstall", "enable", "disable", "startup"):
         fail(f"Unknown command {command}.")
     if os.geteuid() != 0:
         fail(f"ddistro_component {command} must run as root.")
-    if not args or not ID.match(args[0]):
-        fail(f"Usage: ddistro_component {command} <id>")
-    component_id, options = args[0], args[1:]
+    if command == "startup":
+        if args:
+            fail("Usage: ddistro_component startup")
+    else:
+        if not args or not ID.match(args[0]):
+            fail(f"Usage: ddistro_component {command} <id>")
+        component_id, options = args[0], args[1:]
     os.umask(0o022)
     with open(LOCK_PATH, "w") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Boot runs in the background and must wait for an in-progress install.
+            flags = fcntl.LOCK_EX if command == "startup" else fcntl.LOCK_EX | fcntl.LOCK_NB
+            fcntl.flock(lock, flags)
         except BlockingIOError:
             fail("Another component install is running. Wait for it to finish.")
-        if command == "uninstall":
+        if command == "startup":
+            start_enabled_services()
+        elif command == "uninstall":
             if options not in ([], ["--remove-data"]):
                 fail("Usage: ddistro_component uninstall <id> [--remove-data]")
             uninstall(component_id, options == ["--remove-data"])
