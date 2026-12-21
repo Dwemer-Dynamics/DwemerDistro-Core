@@ -13,8 +13,7 @@ The product registry in [etc/dwemerdistro-products.json](etc/dwemerdistro-produc
 | 8100 | Web UI and API under `/chim/`, including the `/chim/ws` proxy |
 | 8101 | WebSocket backend |
 | 8102 | Internal notification HTTP API |
-| 8103 | PHP-FPM when using TCP |
-| 8104 to 8109 | Reserved for future CHIM services |
+| 8103 to 8109 | Reserved for future CHIM services |
 
 Legacy HerikaServer and the dashboard keep 8081. Lorkhan keeps 8090. See the [assistant callback setup](ASSISTANT_API.md) when moving an existing CHIM installation.
 
