@@ -21,7 +21,7 @@ if [ ! -x /home/dwemer/.lmstudio/bin/lms ]; then
     trap 'rm -f "$installer"' EXIT
     curl --fail --location --proto '=https' --tlsv1.2 https://lmstudio.ai/install.sh -o "$installer"
     # Fail closed if the reviewed upstream bootstrap changes. Refresh this hash after review.
-    echo "7542a1836332ff11c600662776821ff08e3bb0e6a24ca9ef602e5853633b3c91  $installer" | sha256sum -c - || {
+    echo "43594cd6f56830e8e7d90cb5b179244e4e14f5d9020fed860998ea9a23286c64  $installer" | sha256sum -c - || {
         echo 'The upstream installer changed. Update DwemerDistro for a reviewed installer.' >&2; exit 1;
     }
     chmod 644 "$installer"
