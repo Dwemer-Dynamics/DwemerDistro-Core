@@ -481,8 +481,9 @@ a file directly in `/etc/init.d`, `/usr/local/sbin` or `/usr/local/lib/dwemerdis
 an Apache or PostgreSQL script (it must also pass the trusted-helper check when used, and must
 accept `restart`); `pidfile` is under `/run/` (not Apache's); `comm` is the 1-15 character
 process name (not `apache2`, `postgres`, `postmaster`, `init` or `systemd`); `ports` lists 1-8
-distinct ports from 1024-65535, none of them Apache's `Listen` ports or PostgreSQL's; and
-`http_path`, when given, is a plain absolute path. Code-owned `apache` cannot be overridden.
+distinct ports from 1024-65535, excluding Apache listeners, PostgreSQL and the product registry's
+`port_reservations`. The optional `http_path` is a plain absolute path.
+Code-owned `apache` cannot be overridden.
 Registering is root trust: the init script runs as root.
 
 The controller refuses a restart before running an init script unless its own mount and

@@ -1,5 +1,8 @@
 {
   "schema_version": 1,
+  "port_reservations": {
+    "chim4": [8100, 8101, 8102, 8103, 8104, 8105, 8106, 8107, 8108, 8109]
+  },
   "products": [
     {
       "id": "herika",

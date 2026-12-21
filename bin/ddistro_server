@@ -306,7 +306,19 @@ try:
         if st.st_uid != 0 or st.st_mode & 0o022:
             raise ValueError("must be owned by root and writable only by root")
     with open(path, encoding="utf-8") as handle:
-        products = json.load(handle)["products"]
+        registry = json.load(handle)
+    products = registry["products"]
+    reservations = registry.get("port_reservations", {})
+    if type(reservations) is not dict:
+        raise ValueError("port_reservations must map owners to port lists")
+    reserved_ports = set()
+    for owner, ports in reservations.items():
+        if not owner or type(ports) is not list or not ports:
+            raise ValueError("each port reservation needs an owner and a list of ports")
+        for port in ports:
+            if type(port) is not int or not 1024 <= port <= 65535 or port in reserved_ports:
+                raise ValueError(f"invalid or duplicate reserved port for {owner}")
+            reserved_ports.add(port)
     package_name = re.compile(r"[a-z0-9][a-z0-9+.-]+")
     directory_name = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
 
@@ -340,6 +352,8 @@ try:
                 raise ValueError(f"product {product.get('id')!r} has an invalid vhost_proxy value")
         # ddistro_doctor reads these; rejecting them here too keeps a bad entry failing closed.
         background_port = product.get("background_port", 1)
+        if int(product["port"]) in reserved_ports or background_port in reserved_ports:
+            raise ValueError(f"{product['id']} conflicts with a reserved port")
         if type(background_port) is not int or not 0 < background_port < 65536 \
                 or not re.fullmatch(r"(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+", str(product.get("health_path", "/x"))) \
                 or not re.fullmatch(r"[a-z_][a-z0-9_]*", str(product.get("doctor_core_table", "x"))):
