@@ -4,6 +4,20 @@ DwemerDistro provides the shared WSL runtime used by the Dwemer Dynamics game se
 
 Fresh distribution payloads do not include HerikaServer, StobeServer, DialecticServer, or ReignServer. Users choose the servers they want in the launcher Quickstart or install them later from Mods.
 
+## Reserved server ports
+
+The product registry in [etc/dwemerdistro-products.json](etc/dwemerdistro-products.json) assigns dedicated TCP ports under `port_reservations`. Core refuses overlapping product assignments and rejects registered service checks on these ports even when the server is stopped. Reservations do not start listeners or change firewall rules.
+
+| TCP port | CHIM service |
+| ---: | --- |
+| 8100 | Web UI and API under `/chim/`, including the `/chim/ws` proxy |
+| 8101 | WebSocket backend |
+| 8102 | Internal notification HTTP API |
+| 8103 | PHP-FPM when using TCP |
+| 8104 to 8109 | Reserved for future CHIM services |
+
+Legacy HerikaServer and the dashboard keep 8081. Lorkhan keeps 8090. See the [assistant callback setup](ASSISTANT_API.md) when moving an existing CHIM installation.
+
 ## Reign and UTF-8
 
 The launcher's **Rollback ReignServer** action uses `ddistro_server rollback-list reign` and `ddistro_server rollback reign <retained-version-id>`. Only retained builds whose manifest, lowercase database name, and schema compatibility were verified while running are offered. `rollback-metadata` lives beside the retained runtime directories. Every activation records the previous/current compatible builds; older builds without database-name/schema reporting are excluded. Rollback validates the artifact inventory and checks the current database schema again, preserves campaigns/settings/databases, and restores the prior runtime if startup fails. The source checkout and update channel stay unchanged.

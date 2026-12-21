@@ -124,7 +124,7 @@ and the client supplies tools and a front end.
 Root sets the client's tool callback once. It is a loopback port and a path, never a URL from the client:
 
 ```sh
-ddistro_api callback chim4 --port 18090 --path /chim/api/v1/assistant/tool
+ddistro_api callback chim4 --port 8100 --path /chim/api/v1/assistant/tool
 ddistro_api callback chim4 --clear
 ```
 
