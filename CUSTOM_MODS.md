@@ -71,7 +71,7 @@ publication or gameplay. Normal players use public GitHub release APIs.
 
 ## Legacy branch installations (manifest version 1)
 
-`bin/ddistro_custom_mod` installs and manages user-added PHP 8.2 + PostgreSQL mod
+`bin/ddistro_custom_mod` installs and manages user-added PHP + PostgreSQL mod
 servers from public Git repositories. It is a narrow contract, not a plugin platform:
 the distro owns the registry and every operation, and the launcher only calls it with
 argument vectors.
@@ -87,7 +87,7 @@ ddistro_custom_mod backup <id>                            # root
 ddistro_custom_mod unregister <id>                        # root; keeps files and database
 ddistro_custom_mod start-services [<id>]                  # root; start mod workers (setup.service_script)
 ddistro_custom_mod stop-services [<id>]                   # root; stop them
-ddistro_custom_mod setup-web                              # root; shared loopback listener
+ddistro_custom_mod setup-web                              # root; shared listener
 ddistro_custom_mod setup-web --protect-project <id>       # root; opt a project folder into source denials
 ddistro_custom_mod setup-web --protect-root <Name>Server  # root; the same for /var/www/html/<Name>Server
 ddistro_custom_mod migrate-root <id> --server-folder <Name>Server   # root; move an install there
@@ -96,21 +96,23 @@ ddistro_custom_mod migrate-root <id> --drop-legacy-url    # root; retire the old
 
 ## Shared web port
 
-All custom mods share one loopback Apache listener, `CUSTOM_MODS_PORT` in the root-owned
-`/etc/dwemerdistro_services.conf` (default `19000`, allowed `19000`-`19999`). Each mod
+All custom mods share one Apache listener, `CUSTOM_MODS_PORT` in the root-owned
+`/etc/dwemerdistro_services.conf` (default `19000`, allowed `19000`-`19999`). By default it
+answers this computer only; see [Game on another PC](#game-on-another-pc). Each mod
 gets its own path (`/custom-mods/<id>/`) and its own database; there are no per-mod
-ports or automatic port allocation. A mod's own background worker runs only through
+public ports. A mod that declares `web.websocket` also gets one internal loopback port
+(see [Public folders, routes and WebSocket](#public-folders-routes-and-websocket)). A mod's own background worker runs only through
 `setup.service_script` (see [Mod services](#mod-services)). Official server ports (`8081`, `8083`,
 `8088`, and the rest) and their Apache sites are unchanged. A manually installed
 `/var/www/html/ExampleServer` is served on the same port at `/ExampleServer`.
 
-The file is read as data, never sourced: only a line `CUSTOM_MODS_PORT=<number>` is
-accepted, and any other value or a file that is not root-owned and root-writable only is
+The file is read as data, never sourced: only the lines `CUSTOM_MODS_PORT=<number>` and
+`CUSTOM_MODS_BIND=127.0.0.1` or `CUSTOM_MODS_BIND=0.0.0.0` are accepted, and any other value or a file that is not root-owned and root-writable only is
 refused with a clear message.
 
 `setup-web` writes only its own site file,
 `/etc/apache2/sites-available/dwemerdistro-custom-mods.conf`, with
-`Listen 127.0.0.1:<port>`, `DocumentRoot /var/www/html`, and access limited to
+`Listen <address>:<port>`, `DocumentRoot /var/www/html`, and access limited to
 `/ExampleServer` and `/custom-mods/<id>`. It enables that site, runs
 `apache2ctl configtest`, and reloads Apache only if it is running. It refuses, changing
 nothing, when another enabled Apache config already uses the port, another program
@@ -119,6 +121,50 @@ only root can change), or its site link points elsewhere. When nothing changed i
 repeats `apache2ctl configtest`. If the test or reload fails, its previous file comes back. Startup (`start_env`) runs it before Apache
 starts, and install, update, switch, and restore run it before the health check. `status`
 and `check` only read the port.
+
+### Game on another PC
+
+The game PC and the distro can be different computers. As root, set
+`CUSTOM_MODS_BIND=0.0.0.0` in `/etc/dwemerdistro_services.conf`, then run
+`sudo ddistro_custom_mod setup-web`. Then use `http://<distro computer's address>:<port>/...`
+as the client's `server_url`. Windows may also need a firewall rule, and WSL its mirrored
+network mode, before another PC reaches the port.
+
+Every device on the network can then open every custom mod, and mod dashboards have no
+login. Use it only on a network you trust. `setup-web` prints this warning each time. An
+update never changes the setting. A changed address restarts Apache once instead of
+reloading it, because one port cannot be moved between addresses in a reload.
+
+### Public folders, routes and WebSocket
+
+A manifest may add an optional `web` section. Without it nothing changes: the mod folder is
+served as described above and below.
+
+```json
+"web": {
+  "public": ["api", "ui/public", "ui/assets"],
+  "front_controllers": ["api/index.php", "ui/public/index.php"],
+  "websocket": "api/v1/ws"
+}
+```
+
+| Key | Rule |
+|---|---|
+| `public` | Required. 1-10 folders. Only these are served; every other path in the mod answers `403` on every listener. `dashboard_path`, `health_path` and `assets` must be inside them. |
+| `front_controllers` | Optional tracked `index.php` files in a public folder. A path below that folder that is not a file goes to it (Apache `FallbackResource`). |
+| `websocket` | Optional path in a public folder. Apache proxies it to `ws://127.0.0.1:<internal port>/ws`. |
+
+- The internal port (`28200`-`28299`) is assigned on install, stored in the registry entry as
+  `websocket_port`, and kept across updates and removal. The mod reads it from the
+  environment variable `DWEMER_MOD_WS_PORT`, in PHP requests and in its `service_script`.
+  Its process must listen on `127.0.0.1` only, and must ping at least once a minute:
+  Apache closes an idle proxied connection after its timeout.
+- The mod's own process must check who connects. Apache only forwards.
+- The mod's root URL redirects to `dashboard_path`.
+- The rules are written before the mod's files are placed, and before an updated version
+  runs. If they cannot be applied, the operation stops.
+
+### Denied source folders
 
 The same site file also denies, with explicit Apache rules and no `.htaccess`:
 
@@ -332,11 +378,13 @@ The repository must contain `dwemer-mod.json` at its root on its default branch,
 | `name`, `description` | Plain text, at most 60 and 300 characters. `description` and `project_url` are optional. |
 | `author` | Optional author or team display name: text of at most 80 characters after trimming, with no control characters. Allowed in versions 1 and 2. Without it the launcher shows the repository owner. |
 | `dashboard_path`, `health_path` | Relative paths inside the mod folder. Segments use `A-Z a-z 0-9 . _ -`, may not start with `.`, and may not be `..`. `health_path` must be a tracked file. |
-| `requirements` | Exactly `{"php": "8.2", "postgresql": true}`. The value is kept for existing manifests; mods run on the shared PHP that `ensure_php_security` verifies for the Debian release (PHP 8.2 on Debian 12, PHP 8.4 on Debian 13), and `php -l` and the migration script run on that runtime. |
+| `requirements` | `{"php": "8.2", "postgresql": true}` or `{"php": "8.4", "postgresql": true}`. It is the lowest PHP the mod needs: `8.2` installs everywhere, `8.4` is refused, before any change, on a distro whose shared PHP is older. Mods run on the shared PHP that `ensure_php_security` verifies for the Debian release (PHP 8.2 on Debian 12, PHP 8.4 on Debian 13), and `php -l` and the migration script run on that runtime. |
 | `setup.config_template` | Tracked `.php` file. It must contain `'<token_placeholder>'` and `'<database_placeholder>'` exactly once each, as quoted PHP strings. |
 | `setup.config_path` | Untracked private `.php` file. A repository that tracks it is rejected. |
 | `setup.migrate_script` | Tracked `.php` script, safe to run repeatedly. It reads `config_path` and exits non-zero on failure. |
-| `setup.service_script` | Optional tracked `.sh` file (same path rules) that starts and stops the mod's own background worker. The only optional `setup` key. See [Mod services](#mod-services). |
+| `setup.service_script` | Optional tracked `.sh` file (same path rules) that starts and stops the mod's own background worker. See [Mod services](#mod-services). |
+| `setup.composer_json` | Optional tracked `composer.json` with a tracked `composer.lock` beside it and no tracked `vendor/`. See [PHP packages](#php-packages). |
+| `web` | Optional public folders, front controllers and WebSocket path. See [Public folders, routes and WebSocket](#public-folders-routes-and-websocket). |
 | `branches` | Optional `{"default": "main", "allowed": ["main", "dev", "unstable"]}`. At most 10 branch names; `default` must be in `allowed`. See below. |
 | `server_folder` | Optional `"<Name>Server"`: install directly in `/var/www/html/<Name>Server`. See [Direct server folders](#direct-server-folders). |
 | `assets` | Optional `{"icon": "...", "banner": "..."}`; either key may be left out. Each is a relative path (same rules as above) to a tracked `.png`, `.jpg`, or `.jpeg` file. URLs are not accepted. |
@@ -349,6 +397,17 @@ an asset is not declared or its file is missing or a link. Manifests without `as
 work as before.
 
 The repository tree may not contain symbolic links, submodules, or `.git` paths.
+
+### PHP packages
+
+With `setup.composer_json`, install, update, switch and release install run this as `dwemer`,
+in that file's folder, before the migration script:
+
+`composer install --no-dev --no-scripts --no-plugins --prefer-dist --optimize-autoloader`
+
+Only the exact packages in `composer.lock` are installed. Scripts and Composer plugins never
+run. It needs an internet connection; a failure stops the operation before migrations and
+**Update** retries it. A release package must leave `vendor/` out.
 
 ### Client/server repositories
 
@@ -413,8 +472,8 @@ columns or tables you do not know.
 4. root creates the scoped folder (`dwemer:www-data`, no world access) and the scoped
    database owned by the existing `dwemer` role. The role is never created or changed.
 5. As `dwemer`: clone, validate again, check out, write `config_path` from the template
-   (only if missing) with a random token and the scoped database name, lint it, and run
-   `migrate_script`.
+   (only if missing) with a random token and the scoped database name, lint it, install the
+   locked PHP packages if the manifest names a `composer_json`, and run `migrate_script`.
 6. root runs `setup-web` (below), then the health URL
    `http://127.0.0.1:<CUSTOM_MODS_PORT>/custom-mods/<id>/<health_path>` (or `/<server_folder>/...`) must answer 200.
    Only then is the registry entry marked `ready`. A failure is recorded as `failed` with a
@@ -480,7 +539,8 @@ sudo ddistro_custom_mod stop-services [<id>]    # each registered mod (or one), 
 - **How it runs.** root checks that the registered folder is a plain folder reached without
   links and that the script is a regular file inside it (no link at any step). It then runs
   `bash <service_script> start` (or `stop`) as `dwemer`, never root, with the mod folder as
-  the working folder and a minimal environment (`PATH`, `LANG`, `LC_ALL`, `HOME`). Mods
+  the working folder and a minimal environment (`PATH`, `LANG`, `LC_ALL`, `HOME`, and `DWEMER_MOD_WS_PORT`
+  for a mod with `web.websocket`). Mods
   without the field are skipped; `start` skips a mod that is not `ready`.
 - **Return quickly.** The script must start (or stop) its worker and exit within 60 seconds,
   for example with `nohup ... &` or `setsid` and a PID file. A script that runs longer is

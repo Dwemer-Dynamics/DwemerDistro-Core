@@ -372,6 +372,7 @@ def command(manager, args):
         doc, manifest, pin, base, assets, release_id = inspect_release(m, args)
         if pin != args.get("expect_release") or doc["commit"] != args.get("expect_commit"):
             raise ValueError("Release changed after preview; check it again.")
+        m.require_php_version(manifest["requirements"]["php"])
         mod_id = manifest["id"]
         if not previous:
             state, found = m.registry_state(mod_id, doc["repository"], False)
@@ -381,10 +382,10 @@ def command(manager, args):
                     previous.pop("unregistered_from", None)
                 else:
                     raise ValueError("Mod id is already claimed; no existing installation is adopted.")
-        # A release may add, move or drop its service_script; the rest of the setup contract is fixed.
-        fixed_setup = {k: v for k, v in manifest["setup"].items() if k != "service_script"}
+        # A release may add, move or drop its optional setup files; the rest of the setup contract is fixed.
+        fixed_setup = {k: v for k, v in manifest["setup"].items() if k not in m.OPTIONAL_SETUP_KEYS}
         if previous and (previous["id"] != mod_id or previous["repository"] != doc["repository"] or
-                         {k: v for k, v in previous["setup"].items() if k != "service_script"} != fixed_setup or
+                         {k: v for k, v in previous["setup"].items() if k not in m.OPTIONAL_SETUP_KEYS} != fixed_setup or
                          previous.get("server_folder", "") != manifest["server_folder"]):
             raise ValueError("Release identity, server folder or private configuration contract changed.")
         pending = previous.get("pending_release") if previous else None
@@ -415,16 +416,6 @@ def command(manager, args):
                 m.services([previous], "stop")
                 entry = dict(previous)
             else:
-                if manifest["server_folder"]:
-                    m.protect_root(manifest["server_folder"])
-                else:
-                    m.protect_project(mod_id)
-                m.setup_web()
-                if manifest["server_folder"]:
-                    m.create_direct_root(folder)
-                else:
-                    os.mkdir(folder, 0o750)
-                    os.chown(folder, m.pwd_uid(m.APP_USER), m.group_id(m.WEB_GROUP))
                 entry = {"id": mod_id, "repository": doc["repository"], "local_source": False,
                          "folder": folder, "server_folder": manifest["server_folder"],
                          "database": m.database_name_for(mod_id), "setup": manifest["setup"],
@@ -434,13 +425,28 @@ def command(manager, args):
                          pending_release=release_record, name=manifest["name"], description=manifest["description"],
                          project_url=manifest["project_url"], dashboard_path=manifest["dashboard_path"],
                          health_path=manifest["health_path"], assets=manifest["assets"], setup=manifest["setup"],
-                         updated_at=m.now_utc())
+                         web=manifest["web"], updated_at=m.now_utc())
             m.apply_display_metadata(entry, manifest)
+            m.assign_websocket_port(entry)
+            if not previous:
+                # Denied on every listener before the folder exists, so no source is ever served from it.
+                if manifest["server_folder"]:
+                    m.protect_root(manifest["server_folder"])
+                else:
+                    m.protect_project(mod_id)
+                m.setup_web(pending=entry)
+                if manifest["server_folder"]:
+                    m.create_direct_root(folder)
+                else:
+                    os.mkdir(folder, 0o750)
+                    os.chown(folder, m.pwd_uid(m.APP_USER), m.group_id(m.WEB_GROUP))
             m.write_entry(entry)
             receipt = os.path.join(temporary, "apply.json")
             Path(receipt).write_text(json.dumps({"old": old_files, "new": files, "interrupted": bool(pending)}), encoding="utf-8")
             os.chmod(receipt, 0o644)
             try:
+                if previous and (manifest["web"] or previous.get("web")):
+                    m.setup_web()  # the incoming public folders apply before its files are used
                 result = m.run(["python3", os.path.abspath(__file__), "--apply", stage, folder, receipt], user=m.APP_USER, timeout=900)
                 if result.returncode:
                     raise ValueError("Package files could not be applied. Retry the same release; private data was kept.")

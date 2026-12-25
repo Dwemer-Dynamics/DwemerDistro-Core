@@ -42,6 +42,12 @@ SERVICES_CONF = "/etc/dwemerdistro_services.conf"
 CUSTOM_PORT_DEFAULT = 19000
 CUSTOM_PORT_MIN, CUSTOM_PORT_MAX = 19000, 19999
 CUSTOM_PORT_LINE = re.compile(r'^CUSTOM_MODS_PORT=("?)([0-9]{1,5})\1\Z')
+# The address of the shared listener: this computer only, or every network the distro is on.
+CUSTOM_BIND_DEFAULT, CUSTOM_BIND_ALL = "127.0.0.1", "0.0.0.0"
+CUSTOM_BIND_LINE = re.compile(r'^CUSTOM_MODS_BIND=("?)(127\.0\.0\.1|0\.0\.0\.0)\1\Z')
+# Internal loopback ports, one per mod that declares web.websocket; Apache proxies the public path to it.
+WEBSOCKET_PORT_MIN, WEBSOCKET_PORT_MAX = 28200, 28299
+WEBSOCKET_PORT_ENV = "DWEMER_MOD_WS_PORT"
 APACHE_DIR = "/etc/apache2"
 WEB_SITE = "dwemerdistro-custom-mods"
 WEB_MARKER = "# Managed by ddistro_custom_mod setup-web; do not edit."
@@ -101,7 +107,7 @@ RESERVED_IDS = load_products() | {
     "template", "custom-mods", "html", "admin", "root", "www-data",
 }
 MANIFEST_KEYS = {"schema_version", "id", "name", "description", "project_url", "dashboard_path",
-                 "health_path", "requirements", "setup", "assets", "branches", "server_folder", "author"}
+                 "health_path", "requirements", "setup", "assets", "branches", "server_folder", "author", "web"}
 MAX_AUTHOR = 80
 # Control, format (including bidirectional overrides), surrogate and line/paragraph separator characters.
 DISPLAY_TEXT_REJECTED = {"Cc", "Cf", "Cs", "Zl", "Zp"}
@@ -110,16 +116,22 @@ MAX_BRANCHES = 10
 ASSET_KEYS = ("icon", "banner")
 ASSET_EXTENSIONS = (".png", ".jpg", ".jpeg")
 REQUIREMENT_KEYS = {"php", "postgresql"}
+# "8.2" runs on every supported distro; "8.4" is refused where the shared PHP is older.
+PHP_VERSIONS = ("8.2", "8.4")
 SETUP_KEYS = {"config_template", "config_path", "token_placeholder", "database_placeholder",
               "migrate_script"}
-# The only optional setup key: a tracked .sh file the mod uses to start and stop its own worker.
-OPTIONAL_SETUP_KEYS = {"service_script"}
+# service_script: a tracked .sh file the mod uses to start and stop its own worker.
+# composer_json: a tracked composer.json whose locked packages are installed before migrations.
+OPTIONAL_SETUP_KEYS = {"service_script", "composer_json"}
+WEB_KEYS = {"public", "front_controllers", "websocket"}
+MAX_WEB_PATHS = 10
 PLACEHOLDER_PATTERN = re.compile(r"^[A-Za-z0-9_]{6,64}\Z")
 MAX_MANIFEST_BYTES = 16 * 1024
 MAX_TEMPLATE_BYTES = 256 * 1024
 CHECK_TIMEOUT = 300
 CLONE_TIMEOUT = 900
 MIGRATE_TIMEOUT = 600
+COMPOSER_TIMEOUT = 900
 # Seconds a mod's service script may take to start or stop its worker and return.
 SERVICE_TIMEOUT = 60
 # Root-owned, so a mod can never replace its log with a link.
@@ -307,14 +319,14 @@ def parse_manifest(raw):
     requirements = manifest.get("requirements")
     if not isinstance(requirements, dict) or set(requirements) != REQUIREMENT_KEYS:
         raise ModError("Manifest requirements must list exactly php and postgresql.")
-    if requirements.get("php") != "8.2" or requirements.get("postgresql") is not True:
-        raise ModError("Manifest requirements must be {\"php\": \"8.2\", \"postgresql\": true}.")
-    result["requirements"] = {"php": "8.2", "postgresql": True}
+    if requirements.get("php") not in PHP_VERSIONS or requirements.get("postgresql") is not True:
+        raise ModError("Manifest requirements must be {\"php\": \"8.2\" or \"8.4\", \"postgresql\": true}.")
+    result["requirements"] = {"php": requirements["php"], "postgresql": True}
 
     setup = manifest.get("setup")
     if not isinstance(setup, dict) or not SETUP_KEYS <= set(setup) <= SETUP_KEYS | OPTIONAL_SETUP_KEYS:
         raise ModError("Manifest setup must contain exactly: " + ", ".join(sorted(SETUP_KEYS))
-                       + " (and optionally service_script)")
+                       + " (and optionally " + " and ".join(sorted(OPTIONAL_SETUP_KEYS)) + ")")
     clean_setup = {}
     for key in ("config_template", "config_path", "migrate_script"):
         clean_setup[key] = validate_relative_path(setup.get(key), "setup." + key)
@@ -324,6 +336,10 @@ def parse_manifest(raw):
         clean_setup["service_script"] = validate_relative_path(setup["service_script"], "setup.service_script")
         if not clean_setup["service_script"].endswith(".sh"):
             raise ModError("Manifest setup.service_script must be a .sh file.")
+    if "composer_json" in setup:
+        clean_setup["composer_json"] = validate_relative_path(setup["composer_json"], "setup.composer_json")
+        if clean_setup["composer_json"].split("/")[-1] != "composer.json":
+            raise ModError("Manifest setup.composer_json must name a composer.json file.")
     for key in ("token_placeholder", "database_placeholder"):
         value = setup.get(key)
         if not isinstance(value, str) or not PLACEHOLDER_PATTERN.match(value):
@@ -336,6 +352,9 @@ def parse_manifest(raw):
     result["setup"] = clean_setup
     result["assets"] = parse_assets(manifest.get("assets"))
     result["branches"] = parse_branches(manifest.get("branches"))
+    result["web"] = parse_web(manifest.get("web"))
+    if result["web"]:
+        check_public_paths(result)
     if version == 2:
         try:
             release_support().validate_distribution(manifest)
@@ -354,6 +373,45 @@ def check_served_paths(manifest, suffix=""):
             [("assets." + k, v) for k, v in manifest["assets"].items()]:
         if re.match(rf"^(server/)?({PROJECT_SOURCE_DIRS})(/|$)", path) or re.search(rf"(^|/)({PROJECT_PRIVATE_FILES})$", path):
             raise ModError(f"Manifest {label} is in a folder or file a server_folder install never serves.{suffix}")
+
+
+def parse_web(web):
+    """Optional {"public", "front_controllers", "websocket"}; None keeps the whole mod folder served as before.
+
+    With it only the public folders are served and everything else in the mod answers 403.
+    """
+    if web is None:
+        return None
+    if not isinstance(web, dict) or set(web) - WEB_KEYS or "public" not in web:
+        raise ModError("Manifest web must contain public, and may contain front_controllers and websocket.")
+    clean = {"public": [], "front_controllers": [], "websocket": ""}
+    for key in ("public", "front_controllers"):
+        paths = web.get(key, [])
+        if not isinstance(paths, list) or len(paths) > MAX_WEB_PATHS or (key == "public" and not paths):
+            raise ModError(f"Manifest web.{key} must be a list of at most {MAX_WEB_PATHS} paths.")
+        clean[key] = [validate_relative_path(path, "web." + key) for path in paths]
+        if len(set(clean[key])) != len(clean[key]):
+            raise ModError(f"Manifest web.{key} lists a path twice.")
+    for path in clean["front_controllers"]:
+        if not path.endswith("/index.php") or not is_public_path(clean, path):
+            raise ModError("Manifest web.front_controllers must be index.php files inside a web.public folder.")
+    if web.get("websocket"):
+        clean["websocket"] = validate_relative_path(web["websocket"], "web.websocket")
+        if not is_public_path(clean, clean["websocket"]):
+            raise ModError("Manifest web.websocket must be inside a web.public folder.")
+    return clean
+
+
+def is_public_path(web, path):
+    return any(path.rstrip("/") == folder or path.startswith(folder + "/") for folder in web["public"])
+
+
+def check_public_paths(manifest):
+    """Core and the launcher open these over HTTP, so a web block must serve them."""
+    for label, path in [("dashboard_path", manifest["dashboard_path"]), ("health_path", manifest["health_path"])] + \
+            [("assets." + k, v) for k, v in manifest["assets"].items()]:
+        if not is_public_path(manifest["web"], path):
+            raise ModError(f"Manifest {label} must be inside a web.public folder.")
 
 
 def validate_branch_name(branch, message="The repository default branch name is not supported."):
@@ -424,9 +482,23 @@ def validate_tree(entries, manifest, manifest_path=MANIFEST_NAME):
     for path in paths:
         if path == private or path.startswith(private + "/") or private.startswith(path + "/"):
             raise ModError(f"The repository tracks the private config path {private}.")
-    for key in ("config_template", "migrate_script", "service_script"):
+    for key in ("config_template", "migrate_script", "service_script", "composer_json"):
         if key in setup and setup[key] not in paths:
             raise ModError(f"The repository does not contain setup.{key} ({setup[key]}).")
+    if "composer_json" in setup:
+        composer_root = setup["composer_json"][:-len("composer.json")]
+        if composer_root + "composer.lock" not in paths:
+            raise ModError("The repository does not contain the composer.lock beside setup.composer_json.")
+        if any(path.startswith(composer_root + "vendor/") for path in paths):
+            raise ModError("The repository tracks the Composer vendor/ folder, which setup.composer_json installs.")
+    web = manifest.get("web")
+    if web:
+        for folder in web["public"]:
+            if not any(path.startswith(folder + "/") for path in paths):
+                raise ModError(f"The repository does not contain the web.public folder {folder}.")
+        for path in web["front_controllers"]:
+            if path not in paths:
+                raise ModError(f"The repository does not contain the web.front_controllers file {path}.")
     if manifest["health_path"] not in paths:
         raise ModError("The repository does not contain the manifest health_path file.")
     for key, path in manifest["assets"].items():
@@ -524,27 +596,54 @@ def parse_custom_port(text):
     return port
 
 
+def parse_custom_bind(text):
+    """CUSTOM_MODS_BIND from the services file, read like CUSTOM_MODS_PORT; the last line wins."""
+    bind = CUSTOM_BIND_DEFAULT
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("#") or "CUSTOM_MODS_BIND" not in line:
+            continue
+        match = CUSTOM_BIND_LINE.match(line)
+        if not match:
+            raise ModError(f"CUSTOM_MODS_BIND in {SERVICES_CONF} must be {CUSTOM_BIND_DEFAULT} (this computer only) "
+                           f"or {CUSTOM_BIND_ALL} (every network).")
+        bind = match.group(2)
+    return bind
+
+
 CUSTOM_PORT = None
+CUSTOM_BIND = None
+
+
+def read_services_conf():
+    """The root-owned services file as text; "" when it does not exist."""
+    try:
+        info_ = os.lstat(SERVICES_CONF)
+    except FileNotFoundError:
+        return ""
+    if not stat.S_ISREG(info_.st_mode) or info_.st_uid != 0 or info_.st_mode & 0o022:
+        raise ModError(f"{SERVICES_CONF} must be a plain root-owned file that only root can change.")
+    try:
+        with open(SERVICES_CONF, encoding="utf-8") as handle:
+            return handle.read(64 * 1024)
+    except (OSError, UnicodeDecodeError):
+        raise ModError(f"Could not read {SERVICES_CONF}.")
 
 
 def custom_port():
     """The configured shared port; the default when the root-owned services file does not set it."""
     global CUSTOM_PORT
     if CUSTOM_PORT is None:
-        try:
-            info_ = os.lstat(SERVICES_CONF)
-        except FileNotFoundError:
-            CUSTOM_PORT = CUSTOM_PORT_DEFAULT
-            return CUSTOM_PORT
-        if not stat.S_ISREG(info_.st_mode) or info_.st_uid != 0 or info_.st_mode & 0o022:
-            raise ModError(f"{SERVICES_CONF} must be a plain root-owned file that only root can change.")
-        try:
-            with open(SERVICES_CONF, encoding="utf-8") as handle:
-                text = handle.read(64 * 1024)
-        except (OSError, UnicodeDecodeError):
-            raise ModError(f"Could not read {SERVICES_CONF}.")
-        CUSTOM_PORT = parse_custom_port(text)
+        CUSTOM_PORT = parse_custom_port(read_services_conf())
     return CUSTOM_PORT
+
+
+def custom_bind():
+    """The configured listener address; this computer only unless the owner chose otherwise."""
+    global CUSTOM_BIND
+    if CUSTOM_BIND is None:
+        CUSTOM_BIND = parse_custom_bind(read_services_conf())
+    return CUSTOM_BIND
 
 
 def route_path(mod_id, server_folder=""):
@@ -803,13 +902,19 @@ def read_commit_manifest(checkout, ref):
         raw = git(["show", f"{ref}:{prefix}{MANIFEST_NAME}"], cwd=checkout,
                   message=f"The repository has no {MANIFEST_NAME} at its root or under server/.")
     manifest = parse_manifest(raw.stdout)
+    require_php_version(manifest["requirements"]["php"])
     if prefix and manifest["schema_version"] == 1:
         manifest["dashboard_path"] = prefix + manifest["dashboard_path"]
         manifest["health_path"] = prefix + manifest["health_path"]
         manifest["setup"] = {key: prefix + value if key in ("config_template", "config_path", "migrate_script",
-                                                             "service_script") else value
+                                                             "service_script", "composer_json") else value
                              for key, value in manifest["setup"].items()}
         manifest["assets"] = {key: prefix + path for key, path in manifest["assets"].items()}
+        if manifest["web"]:
+            web = manifest["web"]
+            manifest["web"] = {"public": [prefix + path for path in web["public"]],
+                               "front_controllers": [prefix + path for path in web["front_controllers"]],
+                               "websocket": prefix + web["websocket"] if web["websocket"] else ""}
         manifest_path, prefix = prefix + MANIFEST_NAME, ""
     elif prefix and manifest["distribution"]["server"].get("root", "").rstrip("/") != "server":
         raise ModError("A nested manifest must declare a release package rooted at server/.")
@@ -824,6 +929,18 @@ def read_commit_manifest(checkout, ref):
     if not SHA_PATTERN.match(commit):
         raise ModError("Could not read the repository commit.")
     return manifest, paths, template, commit
+
+
+def require_php_version(version):
+    """Refuse a mod that needs a newer PHP than this distro runs, before anything is changed."""
+    if version == PHP_VERSIONS[0]:
+        return
+    result = run(["php", "-r", "echo PHP_MAJOR_VERSION, '.', PHP_MINOR_VERSION;"], user=APP_USER)
+    found = result.stdout.decode("ascii", "replace").strip()
+    if (result.returncode != 0 or not re.match(r"^[0-9]+\.[0-9]+\Z", found)
+            or [int(part) for part in found.split(".")] < [int(part) for part in version.split(".")]):
+        raise ModError(f"This mod needs PHP {version} or newer; this distro runs PHP {found[:10] or 'unknown'}. "
+                       "Upgrade the distro first. Nothing was changed.")
 
 
 def inspect_repository(source, local_source, branch=None, policy_only=False):
@@ -1148,6 +1265,8 @@ def run_setup_checks(folder, manifest):
             raise ModError(f"{user} cannot read the private config.")
     if run(["php", "-l", config_path], user=APP_USER, cwd=folder).returncode != 0:
         raise ModError("The private config has a PHP syntax error.")
+    if "composer_json" in setup:
+        install_packages(folder, setup["composer_json"])
     info("Applying database migrations as dwemer.")
     result = run(["php", setup["migrate_script"]], user=APP_USER, cwd=folder, timeout=MIGRATE_TIMEOUT)
     for line in result.stdout.decode("utf-8", "replace").splitlines()[-20:]:
@@ -1156,6 +1275,21 @@ def run_setup_checks(folder, manifest):
         for line in result.stderr.decode("utf-8", "replace").splitlines()[-5:]:
             info(line[:300])
         raise ModError("The mod's database migration failed.")
+
+
+def install_packages(folder, composer_json):
+    """The exact packages of composer.lock, as dwemer; repository scripts and Composer plugins never run."""
+    root = composer_json[:-len("composer.json")]
+    if path_has_links(folder, composer_json) or path_has_links(folder, root + "vendor"):
+        raise ModError("The Composer folder goes through a link.")
+    info("Installing the mod's locked PHP packages as dwemer.")
+    result = run(["composer", "install", "--no-dev", "--no-interaction", "--no-scripts", "--no-plugins", "--no-progress",
+                  "--prefer-dist", "--optimize-autoloader"], user=APP_USER,
+                 cwd=os.path.dirname(folder + "/" + composer_json), timeout=COMPOSER_TIMEOUT)
+    if result.returncode != 0:
+        for line in result.stderr.decode("utf-8", "replace").splitlines()[-5:]:
+            info(line[:300])
+        raise ModError("The mod's PHP packages could not be installed. Check the internet connection, then retry.")
 
 
 # Seconds install and update let a just-reloaded Apache answer 503 before it counts as a failure.
@@ -1357,8 +1491,93 @@ def soulkiller_aliases(entry, strict=False):
     return routes
 
 
-def web_site_text(port, protected=(), roots=(), aliases=(), named_aliases=()):
-    """This manager's own Apache site: one loopback listener serving only the custom mod paths.
+def assign_websocket_port(entry):
+    """Give a mod that declares web.websocket its own internal port, kept for as long as it is registered."""
+    if not (entry.get("web") or {}).get("websocket"):
+        entry.pop("websocket_port", None)
+        return
+    if entry.get("websocket_port"):
+        return
+    used = {other.get("websocket_port") for other in registry_entries()}
+    for port in range(WEBSOCKET_PORT_MIN, WEBSOCKET_PORT_MAX + 1):
+        if port not in used and port_free(port):
+            entry["websocket_port"] = port
+            return
+    raise ModError(f"No free internal port is left ({WEBSOCKET_PORT_MIN}-{WEBSOCKET_PORT_MAX}).")
+
+
+def registry_entries():
+    """Every readable registry entry, removed ones included."""
+    entries = []
+    try:
+        names = sorted(os.listdir(REGISTRY_ROOT))
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        if name.endswith(".json") and not name.startswith("."):
+            try:
+                entries.append(read_entry(name[:-5], include_unregistered=True))
+            except ModError:
+                continue
+    return entries
+
+
+def web_mods(pending=None):
+    """web_mod_rules arguments of every registered mod (removed ones too) with a web block.
+
+    pending is an entry being installed or restored; it replaces its registered version.
+    """
+    entries = [entry for entry in registry_entries() if not pending or entry["id"] != pending["id"]]
+    mods = []
+    for entry in entries + ([pending] if pending else []):
+        try:
+            web = parse_web(entry.get("web"))
+            if web:
+                mods.append(web_mod(entry, web))
+        except (ModError, KeyError) as error:
+            # Skipping it would serve its private folders, so nothing is written at all.
+            raise ModError(f"The web settings of {entry['id']} are damaged: {error} Nothing was changed.")
+    return mods
+
+
+def web_mod(entry, web):
+    """(folder, routes with the canonical one first, web block, dashboard path, internal port) of one mod."""
+    routes = [route_path(entry["id"], entry.get("server_folder", ""))]
+    if entry.get("server_folder") and entry.get("legacy_route"):
+        routes.append(route_path(entry["id"]))
+    port = entry.get("websocket_port")
+    if web["websocket"] and (type(port) is not int or not WEBSOCKET_PORT_MIN <= port <= WEBSOCKET_PORT_MAX):
+        raise ModError("no valid internal port is recorded.")
+    return (entry_folder(entry), routes, web, validate_relative_path(entry["dashboard_path"], "dashboard_path", True),
+            port if web["websocket"] else 0)
+
+
+def web_mod_rules(folder, routes, web, dashboard_path, port):
+    """(server-wide, custom listener) Apache rules of one mod that declares its public folders.
+
+    Everything else in its folder is denied on every listener. Unknown paths beside a front controller
+    go to it, and the WebSocket path is proxied to the mod's own loopback port.
+    """
+    public = "|".join(re.escape(path) for path in web["public"])
+    private = rf"(/+(?!/|({public})(/|$))|$)"
+    outside = f'<DirectoryMatch "^{re.escape(folder)}{private}">\n\tRequire all denied\n</DirectoryMatch>\n'
+    for path in web["front_controllers"]:
+        outside += (f'<Directory "{folder}/{os.path.dirname(path)}">\n'
+                    f"\tFallbackResource {routes[0]}/{path}\n</Directory>\n")
+    if port:
+        outside += f'<Directory "{folder}">\n\tSetEnv {WEBSOCKET_PORT_ENV} {port}\n</Directory>\n'
+    inside = ""
+    for route in routes:
+        inside += f'\tRedirectMatch "^{re.escape(route)}/?$" "{route}/{dashboard_path}"\n'
+        if port:
+            inside += f'\tProxyPass "{route}/{web["websocket"]}" "ws://127.0.0.1:{port}/ws"\n'
+        inside += (f'\t<LocationMatch "^/+{re.escape(route[1:])}{private}">\n\t\tRequire all denied\n'
+                   "\t</LocationMatch>\n")
+    return outside, inside
+
+
+def web_site_text(port, protected=(), roots=(), aliases=(), named_aliases=(), bind=CUSTOM_BIND_DEFAULT, web=()):
+    """This manager's own Apache site: one listener serving only the custom mod paths.
 
     The DirectoryMatch denials sit outside the virtual host, so they also apply on the other
     listeners that serve /var/www/html; the LocationMatch copies come after this listener's
@@ -1393,14 +1612,18 @@ def web_site_text(port, protected=(), roots=(), aliases=(), named_aliases=()):
         source_url = rf"^/+({folders}|custom-mods/+{legacy})/+({source_dirs})(/|$)"
         outside += f'<DirectoryMatch "{source_dir}">\n\tRequire all denied\n</DirectoryMatch>\n'
         inside += f'\t<LocationMatch "{source_url}">\n\t\tRequire all denied\n\t</LocationMatch>\n'
-    return f"""{WEB_MARKER} To change the port, set
-# CUSTOM_MODS_PORT ({CUSTOM_PORT_MIN}-{CUSTOM_PORT_MAX}) in {SERVICES_CONF}, then run:
+    for arguments in web:
+        mod_outside, mod_inside = web_mod_rules(*arguments)
+        outside += mod_outside
+        inside += mod_inside
+    return f"""{WEB_MARKER} To change the port or address, set
+# CUSTOM_MODS_PORT ({CUSTOM_PORT_MIN}-{CUSTOM_PORT_MAX}) or CUSTOM_MODS_BIND in {SERVICES_CONF}, then run:
 #   sudo ddistro_custom_mod setup-web
-Listen 127.0.0.1:{port}
+Listen {bind}:{port}
 <DirectoryMatch "{GIT_DENY_DIR}">
 \tRequire all denied
 </DirectoryMatch>
-{deny_dir_text(SOURCE_DENY_DIR, PRIVATE_DENY_DIR)}{outside}<VirtualHost 127.0.0.1:{port}>
+{deny_dir_text(SOURCE_DENY_DIR, PRIVATE_DENY_DIR)}{outside}<VirtualHost {bind}:{port}>
 \tDocumentRoot /var/www/html
 \t<Location "/">
 \t\tRequire all denied
@@ -1484,12 +1707,14 @@ def sync_folder(folder):
             os.close(folder_fd)
 
 
-def apply_apache(reload, port):
+def apply_apache(reload, port, restart=False):
+    """Test the config, then make a running Apache use it. A changed address needs a restart: a graceful
+    reload would open the new socket while the old one still holds the port."""
     result = run(["apache2ctl", "configtest"], timeout=60)
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip().splitlines()[:1] or [""]
         raise ModError(f"Apache rejected the custom mod listener on port {port}. {detail[0][:200]}".strip())
-    if reload and (run(["/etc/init.d/apache2", "reload"], timeout=120).returncode != 0 or not apache_running()):
+    if reload and (run(["/etc/init.d/apache2", "restart" if restart else "reload"], timeout=120).returncode != 0 or not apache_running()):
         raise ModError(f"Apache could not reload with the custom mod listener on port {port}.")
     deadline = time.monotonic() + 5
     while reload:  # a reload returns before the new listener accepts; wait briefly so health checks see it
@@ -1502,13 +1727,15 @@ def apply_apache(reload, port):
             time.sleep(0.2)
 
 
-def setup_web():
-    """Create or move this manager's own loopback listener; repeatable, needs root and the lock.
+def setup_web(pending=None):
+    """Create or move this manager's own listener; repeatable, needs root and the lock.
+
+    pending is the entry of a mod being installed, so its private folders are denied before they exist.
 
     Official sites and ports.conf are never edited. Moving the port rewrites only this
     file, so only the old custom listener goes away. On failure the previous file returns.
     """
-    port = custom_port()
+    port, bind = custom_port(), custom_bind()
     available, enabled = APACHE_DIR + "/sites-available", APACHE_DIR + "/sites-enabled"
     site, link = f"{available}/{WEB_SITE}.conf", f"{enabled}/{WEB_SITE}.conf"
     for path in (APACHE_DIR, available, enabled):
@@ -1522,7 +1749,7 @@ def setup_web():
         if not stat.S_ISREG(info_.st_mode) or info_.st_uid != 0 or info_.st_mode & 0o022:
             raise ModError(f"{site} is not a plain root-owned file that only root can change. Nothing was changed.")
         with open(site, encoding="utf-8", errors="replace") as handle:
-            previous = handle.read(64 * 1024)
+            previous = handle.read(1024 * 1024)
         if not previous.startswith(WEB_MARKER):
             raise ModError(f"{site} was not written by this manager. Nothing was changed.")
     was_enabled = os.path.lexists(link)
@@ -1530,7 +1757,9 @@ def setup_web():
         named_aliases = soulkiller_aliases(read_entry(SOULKILLER_ID, include_unregistered=True))
     except ModError:
         named_aliases = []
-    text = web_site_text(port, read_protected_projects(), *web_locations(), named_aliases=named_aliases)
+    web = web_mods(pending)
+    text = web_site_text(port, read_protected_projects(), *web_locations(), named_aliases=named_aliases,
+                         bind=bind, web=web)
     conflict = apache_conflict(port, site)
     retry = f"Choose another CUSTOM_MODS_PORT ({CUSTOM_PORT_MIN}-{CUSTOM_PORT_MAX}) in {SERVICES_CONF}, then run " \
             "ddistro_custom_mod setup-web again. Nothing was changed."
@@ -1540,15 +1769,19 @@ def setup_web():
     ours_live = running and was_enabled and previous is not None and config_uses_port(previous, port)
     if not ours_live and not port_free(port):
         raise ModError(f"Port {port} is already in use by another program. " + retry)
+    if any(arguments[4] for arguments in web) and run(["a2enmod", "-q", "proxy", "proxy_wstunnel", "env"],
+                                                      timeout=60).returncode != 0:
+        raise ModError("Could not enable Apache's WebSocket proxy. Nothing was changed.")
+    restart = ours_live and f"\nListen {bind}:{port}\n" not in previous
     if previous == text and was_enabled:
         apply_apache(False, port)
-        ok(f"Custom mods are served on http://127.0.0.1:{port}/.")
+        report_listener(port, bind)
         return port
     write_root_file(site, text)
     try:
         if not was_enabled and run(["a2ensite", "-q", WEB_SITE], timeout=60).returncode != 0:
             raise ModError("Could not enable the custom mod listener site.")
-        apply_apache(running, port)
+        apply_apache(running, port, restart)
     except ModError:
         if previous is None:
             os.unlink(site)
@@ -1557,10 +1790,19 @@ def setup_web():
         if not was_enabled and os.path.islink(link):
             os.unlink(link)
         if running:
-            run(["/etc/init.d/apache2", "reload" if apache_running() else "start"], timeout=120)
+            action = ("restart" if restart else "reload") if apache_running() else "start"
+            run(["/etc/init.d/apache2", action], timeout=120)
         raise
-    ok(f"Custom mods are served on http://127.0.0.1:{port}/.")
+    report_listener(port, bind)
     return port
+
+
+def report_listener(port, bind):
+    ok(f"Custom mods are served on http://127.0.0.1:{port}/.")
+    if bind == CUSTOM_BIND_ALL:
+        info(f"WARNING: every device on your network can open port {port}, including mod dashboards that have no "
+             f"login. To limit it to this computer, set CUSTOM_MODS_BIND={CUSTOM_BIND_DEFAULT} in {SERVICES_CONF} "
+             "and run setup-web again.")
 
 
 # --- Mod services (a mod's own background worker; run as dwemer, never root) ------------
@@ -1621,8 +1863,10 @@ def run_service(entry, action):
     log = open_service_log(entry["id"])
     try:
         os.write(log, f"--- {now_utc()} {action}\n".encode())
+        port = entry.get("websocket_port")
         result = run(["timeout", "-k", "5", str(SERVICE_TIMEOUT), "bash", script, action], user=APP_USER,
-                     cwd=folder, timeout=SERVICE_TIMEOUT + 15, output=log)
+                     cwd=folder, timeout=SERVICE_TIMEOUT + 15, output=log,
+                     env_extra={WEBSOCKET_PORT_ENV: str(port)} if port else None)
     finally:
         os.close(log)
     if result.returncode == 124:
@@ -1748,14 +1992,6 @@ def command_install(args):
     require_existing_role()
     if database_exists(database):
         raise ModError(f"Database {database} already exists. It was kept and is not adopted.")
-    if server_folder:
-        # Denied on every listener before the folder exists, so no source is ever served from it.
-        protect_root(server_folder)
-        try:
-            setup_web()
-        except ModError as error:
-            raise ModError(f"{error} The protection for /{server_folder} is saved but not active; nothing was installed.")
-
     entry = {
         "schema_version": STATUS_SCHEMA_VERSION, "id": mod_id, "name": manifest["name"],
         "description": manifest["description"], "project_url": manifest["project_url"],
@@ -1763,11 +1999,22 @@ def command_install(args):
         "folder": folder, "server_folder": server_folder, "database": database,
         "dashboard_path": manifest["dashboard_path"],
         "health_path": manifest["health_path"], "setup": manifest["setup"], "assets": manifest["assets"],
+        "web": manifest["web"],
         "branches": policy, "branches_checked_at": now_utc(),
         "state": "installing", "message": "Installing.", "installed_at": now_utc(), "updated_at": now_utc(),
         "operation_pid": os.getpid(),
     }
     apply_display_metadata(entry, manifest)
+    assign_websocket_port(entry)
+    if server_folder:
+        # Denied on every listener before the folder exists, so no source is ever served from it.
+        protect_root(server_folder)
+        try:
+            setup_web(pending=entry)
+        except ModError as error:
+            raise ModError(f"{error} The protection for /{server_folder} is saved but not active; nothing was installed.")
+    elif manifest["web"]:
+        setup_web(pending=entry)
 
     if server_folder:
         create_direct_root(folder)
@@ -1972,6 +2219,16 @@ def switch_rollback(entry, folder, old_branch, old_commit, target, error, progre
     except ModError as rollback_error:
         return {"state": "failed", "message": f"Switch to {target} failed: {error} {rollback_error} "
                                               "Choose Update to retry." + database_note}
+    try:
+        # entry is the one from before the switch, so its own public folders and packages return with its code.
+        if progress.get("web"):
+            write_entry(entry)
+            setup_web()
+        if "composer_json" in entry["setup"]:
+            install_packages(folder, entry["setup"]["composer_json"])
+    except ModError as rollback_error:
+        return {"state": "failed", "message": f"Switch to {target} failed: {error} {rollback_error} "
+                                              "Choose Update to retry." + database_note}
     healthy, _ = check_health(entry["id"], {"dashboard_path": entry.get("dashboard_path", ""),
                                             "health_path": entry.get("health_path", ""),
                                             "server_folder": entry.get("server_folder", "")})
@@ -2058,6 +2315,13 @@ def update_checkout(entry, folder, source, local, branch, progress, expect_commi
     progress["changed"] = True
     # Recorded now, so a later failure leaves the registry naming what is checked out and a pinned retry works.
     entry.update(commit=commit, branch=branch)
+    if manifest["web"] or entry.get("web"):
+        # The incoming public folders apply before its files are used.
+        progress["web"] = True
+        entry.update(web=manifest["web"], dashboard_path=manifest["dashboard_path"])
+        assign_websocket_port(entry)
+        write_entry(entry)
+        setup_web()
     apply_permissions(folder)
     write_config_if_missing(folder, manifest, template, entry["id"])
     if not database_exists(entry["database"]):
@@ -2487,9 +2751,11 @@ def restore_entry(entry, remote_manifest, remote_commit, policy=None):
         raise ModError("The kept database is not owned by the dwemer role. Nothing was changed.")
     restored = restored_entry(entry, head, remote_commit, has_database and os.path.isfile(config_path))
     restored["assets"] = manifest["assets"]
+    restored["web"] = manifest["web"]
+    assign_websocket_port(restored)
     if policy:
         restored.update(branches=policy, branches_checked_at=now_utc())
-    setup_web()
+    setup_web(pending=restored)
     write_entry(restored)
     ok(f"{entry['name']} is back in the list. Its files, private config, and database were kept as they were.")
     services([restored], "start")
@@ -2635,8 +2901,8 @@ USAGE = """Usage: ddistro_custom_mod <command> [options]
                                        and adding the same repository again restores it.
   start-services [<id>]                Run each ready mod's setup.service_script with start, as dwemer.
   stop-services [<id>]                 Run each registered mod's setup.service_script with stop, as dwemer.
-  setup-web                            Create or move the shared loopback listener on
-                                       CUSTOM_MODS_PORT from /etc/dwemerdistro_services.conf.
+  setup-web                            Create or move the shared listener on CUSTOM_MODS_PORT and
+                                       CUSTOM_MODS_BIND from /etc/dwemerdistro_services.conf.
   setup-web --protect-project <id>     Also deny /custom-mods/<id> source folders and private
                                        files from now on; run before placing the source.
   setup-web --protect-root <Name>Server

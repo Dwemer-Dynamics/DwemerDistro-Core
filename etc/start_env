@@ -261,7 +261,7 @@ fi
 
 # Start Apache/PHP server
 echo "Starting Apache/PHP/PGSQL Server"
-# Shared loopback listener for custom mods on CUSTOM_MODS_PORT; official sites are not touched.
+# Shared listener for custom mods on CUSTOM_MODS_PORT and CUSTOM_MODS_BIND; official sites are not touched.
 /usr/local/bin/ddistro_custom_mod setup-web || echo "WARNING: The custom mod listener needs attention; official servers are unaffected."
 # Restart only the distro Apache, found through its pidfile. The init script's restart refuses to
 # start it while another apache2 (such as a product's private runtime) runs and this one does not.
