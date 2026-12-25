@@ -82,8 +82,8 @@ REL_PATH_SEGMENT = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*\Z")
 SERVER_FOLDER_PATTERN = re.compile(r"^[A-Z][A-Za-z0-9]{0,40}Server\Z")
 HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 URL_PATH = re.compile(r"^(/[A-Za-z0-9._~-]+)+/?\Z")
-# Official products come from one registry. An installed copy reads only the root-owned file;
-# a checkout run (tests, development) reads the registry beside it.
+# Official products and reserved port blocks come from one registry. An installed copy reads only the
+# root-owned file; a checkout run (tests, development) reads the registry beside it.
 def load_products():
     here = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
     path = os.path.join(here, "..", "etc", "dwemerdistro-products.json")
@@ -94,15 +94,29 @@ def load_products():
             info = os.fstat(handle.fileno())
             if here == "/usr/local/bin" and (info.st_uid != 0 or info.st_mode & 0o022):
                 raise ValueError("must be owned by root and writable only by root")
-            products = json.load(handle)["products"]
-        return {name for product in products for name in (product["id"], os.path.basename(product["root"]).lower())}
-    except (OSError, ValueError, KeyError, TypeError) as error:
+            registry = json.load(handle)
+        products = registry["products"]
+        # A reserved block belongs to the custom mod whose id is its key, or the one port_reservation_owners names.
+        reservations = registry.get("port_reservations", {})
+        owners = registry.get("port_reservation_owners", {})
+        if type(reservations) is not dict or type(owners) is not dict:
+            raise ValueError("port_reservations and port_reservation_owners must be objects")
+        port_owners = {}
+        for key, ports in reservations.items():
+            owner = owners.get(key, key)
+            if type(ports) is not list or not isinstance(owner, str) or not all(type(port) is int for port in ports):
+                raise ValueError(f"the port reservation {key} is not a list of ports with one owner")
+            port_owners.update((port, owner) for port in ports)
+        names = {name for product in products for name in (product["id"], os.path.basename(product["root"]).lower())}
+        return names, port_owners
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         # The same [FAIL] line and exit 1 as main's ModError path, the only error format this tool prints.
         raise SystemExit(f"[FAIL] The product registry {path} is unusable: {error}")
 
 
 # IDs that name official products, their folders, or distro internals.
-RESERVED_IDS = load_products() | {
+PRODUCT_NAMES, RESERVED_PORT_OWNERS = load_products()
+RESERVED_IDS = PRODUCT_NAMES | {
     "chim", "dwemer", "dwemerdistro", "postgres",
     "template", "custom-mods", "html", "admin", "root", "www-data",
 }
@@ -123,7 +137,7 @@ SETUP_KEYS = {"config_template", "config_path", "token_placeholder", "database_p
 # service_script: a tracked .sh file the mod uses to start and stop its own worker.
 # composer_json: a tracked composer.json whose locked packages are installed before migrations.
 OPTIONAL_SETUP_KEYS = {"service_script", "composer_json"}
-WEB_KEYS = {"public", "front_controllers", "websocket"}
+WEB_KEYS = {"public", "front_controllers", "websocket", "port"}
 MAX_WEB_PATHS = 10
 PLACEHOLDER_PATTERN = re.compile(r"^[A-Za-z0-9_]{6,64}\Z")
 MAX_MANIFEST_BYTES = 16 * 1024
@@ -352,8 +366,8 @@ def parse_manifest(raw):
     result["setup"] = clean_setup
     result["assets"] = parse_assets(manifest.get("assets"))
     result["branches"] = parse_branches(manifest.get("branches"))
-    result["web"] = parse_web(manifest.get("web"))
-    if result["web"]:
+    result["web"] = parse_web(manifest.get("web"), result["id"])
+    if result["web"] and result["web"]["public"]:
         check_public_paths(result)
     if version == 2:
         try:
@@ -375,19 +389,20 @@ def check_served_paths(manifest, suffix=""):
             raise ModError(f"Manifest {label} is in a folder or file a server_folder install never serves.{suffix}")
 
 
-def parse_web(web):
-    """Optional {"public", "front_controllers", "websocket"}; None keeps the whole mod folder served as before.
+def parse_web(web, mod_id):
+    """Optional {"public", "front_controllers", "websocket", "port"}; None keeps the whole mod folder served as before.
 
-    With it only the public folders are served and everything else in the mod answers 403.
+    With public only the public folders are served and everything else in the mod answers 403. With
+    only port the whole folder stays served, and also on the mod's own dedicated port.
     """
     if web is None:
         return None
-    if not isinstance(web, dict) or set(web) - WEB_KEYS or "public" not in web:
-        raise ModError("Manifest web must contain public, and may contain front_controllers and websocket.")
+    if not isinstance(web, dict) or set(web) - WEB_KEYS or not ("public" in web or "port" in web):
+        raise ModError("Manifest web must contain public or port, and may contain front_controllers and websocket.")
     clean = {"public": [], "front_controllers": [], "websocket": ""}
     for key in ("public", "front_controllers"):
         paths = web.get(key, [])
-        if not isinstance(paths, list) or len(paths) > MAX_WEB_PATHS or (key == "public" and not paths):
+        if not isinstance(paths, list) or len(paths) > MAX_WEB_PATHS or (key == "public" and not paths and "port" not in web):
             raise ModError(f"Manifest web.{key} must be a list of at most {MAX_WEB_PATHS} paths.")
         clean[key] = [validate_relative_path(path, "web." + key) for path in paths]
         if len(set(clean[key])) != len(clean[key]):
@@ -399,7 +414,19 @@ def parse_web(web):
         clean["websocket"] = validate_relative_path(web["websocket"], "web.websocket")
         if not is_public_path(clean, clean["websocket"]):
             raise ModError("Manifest web.websocket must be inside a web.public folder.")
+    if "port" in web:
+        clean["port"] = web_port(web["port"], mod_id)
     return clean
+
+
+def web_port(port, mod_id):
+    """A dedicated listener port from a block the product registry reserves for this mod."""
+    if (type(port) is not int or CUSTOM_PORT_MIN <= port <= CUSTOM_PORT_MAX
+            or WEBSOCKET_PORT_MIN <= port <= WEBSOCKET_PORT_MAX or RESERVED_PORT_OWNERS.get(port) != mod_id):
+        raise ModError("Manifest web.port must be a whole number from a port block that the distro's product "
+                       f"registry reserves for {mod_id} (never {CUSTOM_PORT_MIN}-{CUSTOM_PORT_MAX} or "
+                       f"{WEBSOCKET_PORT_MIN}-{WEBSOCKET_PORT_MAX}).")
+    return port
 
 
 def is_public_path(web, path):
@@ -912,9 +939,9 @@ def read_commit_manifest(checkout, ref):
         manifest["assets"] = {key: prefix + path for key, path in manifest["assets"].items()}
         if manifest["web"]:
             web = manifest["web"]
-            manifest["web"] = {"public": [prefix + path for path in web["public"]],
-                               "front_controllers": [prefix + path for path in web["front_controllers"]],
-                               "websocket": prefix + web["websocket"] if web["websocket"] else ""}
+            manifest["web"] = dict(web, public=[prefix + path for path in web["public"]],
+                                   front_controllers=[prefix + path for path in web["front_controllers"]],
+                                   websocket=prefix + web["websocket"] if web["websocket"] else "")
         manifest_path, prefix = prefix + MANIFEST_NAME, ""
     elif prefix and manifest["distribution"]["server"].get("root", "").rstrip("/") != "server":
         raise ModError("A nested manifest must declare a release package rooted at server/.")
@@ -1534,7 +1561,7 @@ def web_mods(pending=None, arriving=None):
     mods = []
     for entry in entries + [extra for extra in (pending, arriving) if extra]:
         try:
-            web = parse_web(entry.get("web"))
+            web = parse_web(entry.get("web"), entry["id"])
             if web:
                 mods.append(web_mod(entry, web))
         except (ModError, KeyError) as error:
@@ -1587,6 +1614,8 @@ def web_site_text(port, protected=(), roots=(), aliases=(), named_aliases=(), bi
     grant, which would otherwise override them. Opted-in projects only add their own copies.
     Direct roots are granted on this listener by exact name only, with the same denials in place
     everywhere; a migrated mod's old /custom-mods/<id> URL is an Alias to its one folder.
+    A mod with web.port also gets its own listener that grants only that mod's routes, with the
+    same denials.
     """
     outside = inside = grant = ""
     if protected:
@@ -1615,10 +1644,49 @@ def web_site_text(port, protected=(), roots=(), aliases=(), named_aliases=(), bi
         source_url = rf"^/+({folders}|custom-mods/+{legacy})/+({source_dirs})(/|$)"
         outside += f'<DirectoryMatch "{source_dir}">\n\tRequire all denied\n</DirectoryMatch>\n'
         inside += f'\t<LocationMatch "{source_url}">\n\t\tRequire all denied\n\t</LocationMatch>\n'
+    shared_inside, dedicated = inside, {}
     for arguments in web:
-        mod_outside, mod_inside = web_mod_rules(*arguments)
+        # A named alias of a mod's folder is one more route to it, so it gets the same private-folder denials.
+        folder, routes = arguments[0], arguments[1]
+        routes = routes + [f"/{alias}" for alias, target in named_aliases
+                           if target == folder and f"/{alias}" not in routes]
+        arguments = (folder, routes, *arguments[2:])
+        # A web block with only a port keeps the whole folder served, so it adds no folder rules.
+        mod_outside, mod_inside = web_mod_rules(*arguments) if arguments[2]["public"] else ("", "")
         outside += mod_outside
         inside += mod_inside
+        if arguments[2].get("port"):
+            # Only one mod owns a reserved port; a mod being moved appears twice, at both folders.
+            dedicated.setdefault(arguments[2]["port"], []).append((arguments[0], arguments[1], mod_inside))
+    listeners = ""
+    for mod_port, mods in sorted(dedicated.items()):
+        routes, own_grant, own_inside = [], "", ""
+        for folder, mod_routes, mod_inside in mods:
+            routes += mod_routes
+            own_inside += mod_inside
+            own_grant += "".join(f'\tAlias "/custom-mods/{validate_mod_id(i)}" "{WEB_ROOT}/{validate_server_folder(f)}"\n'
+                                 for i, f in aliases if f"{WEB_ROOT}/{f}" == folder)
+            own_grant += "".join(f'\tAlias "/{alias}" "{target}"\n' for alias, target in named_aliases if target == folder)
+        names = "|".join(re.escape(route[1:]) for route in dict.fromkeys(routes))
+        listeners += f"""Listen {bind}:{mod_port}
+<VirtualHost {bind}:{mod_port}>
+\tDocumentRoot /var/www/html
+\t<Location "/">
+\t\tRequire all denied
+\t</Location>
+{own_grant}\t<LocationMatch "^/({names})(/|$)">
+\t\tRequire all granted
+\t</LocationMatch>
+\t<LocationMatch "{GIT_DENY_URL}">
+\t\tRequire all denied
+\t</LocationMatch>
+\t<LocationMatch "{SOURCE_DENY_URL}">
+\t\tRequire all denied
+\t</LocationMatch>
+{shared_inside}{own_inside}\tErrorLog ${{APACHE_LOG_DIR}}/custom_mods_error.log
+\tCustomLog ${{APACHE_LOG_DIR}}/custom_mods_access.log combined
+</VirtualHost>
+"""
     return f"""{WEB_MARKER} To change the port or address, set
 # CUSTOM_MODS_PORT ({CUSTOM_PORT_MIN}-{CUSTOM_PORT_MAX}) or CUSTOM_MODS_BIND in {SERVICES_CONF}, then run:
 #   sudo ddistro_custom_mod setup-web
@@ -1643,7 +1711,7 @@ Listen {bind}:{port}
 {inside}\tErrorLog ${{APACHE_LOG_DIR}}/custom_mods_error.log
 \tCustomLog ${{APACHE_LOG_DIR}}/custom_mods_access.log combined
 </VirtualHost>
-"""
+{listeners}"""
 
 
 def config_uses_port(text, port):
@@ -1710,24 +1778,27 @@ def sync_folder(folder):
             os.close(folder_fd)
 
 
-def apply_apache(reload, port, restart=False):
+def apply_apache(reload, port, restart=False, *dedicated):
     """Test the config, then make a running Apache use it. A changed address needs a restart: a graceful
-    reload would open the new socket while the old one still holds the port."""
+    reload would open the new socket while the old one still holds the port. dedicated are the web.port
+    listeners, each waited for like the shared one."""
     result = run(["apache2ctl", "configtest"], timeout=60)
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip().splitlines()[:1] or [""]
         raise ModError(f"Apache rejected the custom mod listener on port {port}. {detail[0][:200]}".strip())
     if reload and (run(["/etc/init.d/apache2", "restart" if restart else "reload"], timeout=120).returncode != 0 or not apache_running()):
         raise ModError(f"Apache could not reload with the custom mod listener on port {port}.")
-    deadline = time.monotonic() + 5
-    while reload:  # a reload returns before the new listener accepts; wait briefly so health checks see it
-        try:
-            socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
-            return
-        except OSError:
-            if time.monotonic() >= deadline:
-                raise ModError(f"Apache reloaded but nothing answered on 127.0.0.1:{port} within 5 seconds.")
-            time.sleep(0.2)
+    # A reload returns before the new listeners accept; wait briefly so health checks see them.
+    for listener in (port, *dedicated) if reload else ():
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", listener), timeout=0.5).close()
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise ModError(f"Apache reloaded but nothing answered on 127.0.0.1:{listener} within 5 seconds.")
+                time.sleep(0.2)
 
 
 def setup_web(pending=None, arriving=None):
@@ -1772,19 +1843,31 @@ def setup_web(pending=None, arriving=None):
     ours_live = running and was_enabled and previous is not None and config_uses_port(previous, port)
     if not ours_live and not port_free(port):
         raise ModError(f"Port {port} is already in use by another program. " + retry)
+    restart = ours_live and f"\nListen {bind}:{port}\n" not in previous
+    dedicated = sorted({arguments[2]["port"] for arguments in web if arguments[2].get("port")})
+    for mod_port in dedicated:
+        label = f"Port {mod_port}, the web.port of {RESERVED_PORT_OWNERS[mod_port]},"
+        fix = "Free that port or remove web.port from the mod, then run ddistro_custom_mod setup-web again. " \
+              "Nothing was changed."
+        conflict = apache_conflict(mod_port, site)
+        if conflict:
+            raise ModError(f"{label} is already used by Apache in {conflict}. " + fix)
+        live = running and was_enabled and previous is not None and config_uses_port(previous, mod_port)
+        if not live and not port_free(mod_port):
+            raise ModError(f"{label} is already in use by another program. " + fix)
+        restart = restart or (live and f"\nListen {bind}:{mod_port}\n" not in previous)
     if any(arguments[4] for arguments in web) and run(["a2enmod", "-q", "proxy", "proxy_wstunnel", "env"],
                                                       timeout=60).returncode != 0:
         raise ModError("Could not enable Apache's WebSocket proxy. Nothing was changed.")
-    restart = ours_live and f"\nListen {bind}:{port}\n" not in previous
     if previous == text and was_enabled:
         apply_apache(False, port)
-        report_listener(port, bind)
+        report_listener(port, bind, dedicated)
         return port
     write_root_file(site, text)
     try:
         if not was_enabled and run(["a2ensite", "-q", WEB_SITE], timeout=60).returncode != 0:
             raise ModError("Could not enable the custom mod listener site.")
-        apply_apache(running, port, restart)
+        apply_apache(running, port, restart, *dedicated)
     except ModError:
         if previous is None:
             os.unlink(site)
@@ -1796,14 +1879,17 @@ def setup_web(pending=None, arriving=None):
             action = ("restart" if restart else "reload") if apache_running() else "start"
             run(["/etc/init.d/apache2", action], timeout=120)
         raise
-    report_listener(port, bind)
+    report_listener(port, bind, dedicated)
     return port
 
 
-def report_listener(port, bind):
+def report_listener(port, bind, dedicated=()):
     ok(f"Custom mods are served on http://127.0.0.1:{port}/.")
+    for mod_port in dedicated:
+        ok(f"{RESERVED_PORT_OWNERS[mod_port]} is also served on its web.port, http://127.0.0.1:{mod_port}/.")
     if bind == CUSTOM_BIND_ALL:
-        info(f"WARNING: every device on your network can open port {port}, including mod dashboards that have no "
+        ports = "".join(f" and {mod_port}" for mod_port in dedicated)
+        info(f"WARNING: every device on your network can open port {port}{ports}, including mod dashboards that have no "
              f"login. To limit it to this computer, set CUSTOM_MODS_BIND={CUSTOM_BIND_DEFAULT} in {SERVICES_CONF} "
              "and run setup-web again.")
 
@@ -2500,8 +2586,8 @@ def wait_for_root_grant(entry, name):
     Several fresh connections in a row must agree.
     """
     base = route_base(entry["id"], name)
-    web = parse_web(entry.get("web"))
-    nonce = (web["public"][0] + "/" if web else "") + "ddistro-reload-" + secrets.token_hex(8)
+    web = parse_web(entry.get("web"), entry["id"])
+    nonce = (web["public"][0] + "/" if web and web["public"] else "") + "ddistro-reload-" + secrets.token_hex(8)
     expected = [404] + [403] * len(ROOT_PROBES)
     deadline, agreed = time.monotonic() + RELOAD_TIMEOUT, 0
     while True:
@@ -2808,7 +2894,15 @@ def status_entry(entry, check):
         "release": entry.get("release"), "pending_release": entry.get("pending_release"),
         # The old URL of a migrated mod, kept until its clients are rebuilt; dashboard_url is canonical.
         "legacy_url": (route_base(entry["id"]) + "/") if entry.get("legacy_route") else "",
+        "port_url": "",
     }
+    try:
+        mod_port = (parse_web(entry.get("web"), entry["id"]) or {}).get("port")
+    except ModError:
+        mod_port = None
+    if mod_port:
+        # The mod's own web.port listener; dashboard_url and health_url stay on the shared port.
+        document["port_url"] = f"http://127.0.0.1:{mod_port}{route_path(entry['id'], entry.get('server_folder', ''))}/"
     document.update(asset_urls(entry))
     # The last checked author policy, read from the registry only: status never contacts the remote.
     document["branches"] = stored_policy(entry)

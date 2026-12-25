@@ -11,6 +11,9 @@
     "soulkiller": [8170, 8171, 8172, 8173, 8174, 8175, 8176, 8177, 8178, 8179],
     "yeoman": [8190, 8191, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199]
   },
+  "port_reservation_owners": {
+    "soulkiller": "edgerunner-ai-framework"
+  },
   "products": [
     {
       "id": "herika",
