@@ -12,7 +12,7 @@
 # newly installed, and PHP/Apache configuration is kept byte-for-byte. Maintainer scripts
 # may not start or stop services. Afterwards, only services that were already running and
 # still use replaced PHP code are restarted (Apache, PHP-FPM, LORKHAN worker, and running
-# CHIM4 components); stopped services stay stopped.
+# CHIM components); stopped services stay stopped.
 # When the packages are already fixed there is no APT or network use.
 #
 # --check  Read-only verification (as root; other users cannot inspect every process).
@@ -62,10 +62,15 @@ if [ "$(cd "$(dirname "$0")" && pwd -P)" != /usr/local/bin ]; then
 fi
 APACHE_PID_FILE=/run/apache2/apache2.pid
 FPM_PID_FILE="/run/php/php$PHP_BRANCH-fpm.pid"
-# Optional CHIM4: each component runs under a supervisor that leads its own process group and
-# records "pid start-time" in /run/chim4/<component>.pid. Its isolated Apache is not apache2.
-CHIM4_INIT=/etc/init.d/chim4
-CHIM4_RUN=/run/chim4
+# Optional CHIM (registry system_service chim): each component runs under a supervisor that leads
+# its own process group and records "pid start-time" in /run/chim/<component>.pid. Its isolated
+# Apache is not apache2. Installs from before the chim product id keep /etc/init.d/chim4 and /run/chim4.
+CHIM4_INIT=/etc/init.d/chim
+CHIM4_RUN=/run/chim
+if [ ! -e "$CHIM4_INIT" ] && [ -e /etc/init.d/chim4 ]; then
+    CHIM4_INIT=/etc/init.d/chim4
+    CHIM4_RUN=/run/chim4
+fi
 # An upgrade of an installed package: "Inst name [old] (new origin [arch])".
 PLAN_UPGRADE_PATTERN='^Inst ([^ ]+) \[[^]]+\] \(([^ ]+) '
 BRANCH_PATTERN="${PHP_BRANCH//./\\.}"
@@ -457,14 +462,14 @@ restart_services() {
 restart_chim4_components() {
     local component attempt
     for component in "$@"; do
-        info "Restarting CHIM4 $component so it uses the fixed PHP runtime."
+        info "Restarting CHIM $component so it uses the fixed PHP runtime."
         chim4_trusted && "$CHIM4_INIT" restart "$component" < /dev/null >&2 9>&- \
-            || fail "CHIM4 $component could not be restarted after the PHP security update."
+            || fail "CHIM $component could not be restarted after the PHP security update."
         for attempt in $(seq 15); do
             chim4_running "$component" && break
             sleep 1
         done
-        chim4_running "$component" || fail "CHIM4 $component is not running after the PHP security update restart."
+        chim4_running "$component" || fail "CHIM $component is not running after the PHP security update restart."
     done
 }
 

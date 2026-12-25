@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "port_reservations": {
-    "chim4": [8100, 8101, 8102, 8103, 8104, 8105, 8106, 8107, 8108, 8109]
+    "chim": [8100, 8101, 8102, 8103, 8104, 8105, 8106, 8107, 8108, 8109]
   },
   "products": [
     {
       "id": "herika",
       "name": "CHIM (HerikaServer)",
-      "aliases": ["chim", "skyrim"],
+      "aliases": ["skyrim"],
       "root": "/var/www/html/HerikaServer",
       "database": "dwemer",
       "repository": "https://github.com/Dwemer-Dynamics/HerikaServer.git",
@@ -24,7 +24,7 @@
       "apache_error_log": "error.log",
       "permission_check_dirs": ["log", "logs", "cache", "tmp", "uploads", "data", "data/voices", "soundcache", "conf"],
       "legacy_shared_keys": {"label": "CHIM legacy", "label_column": "label",
-                             "tts_connector": {"cli_id": "chim", "name": "CHIM", "provider_col": "driver", "provider": "pockettts",
+                             "tts_connector": {"cli_id": "herika", "name": "CHIM", "provider_col": "driver", "provider": "pockettts",
                                                "url_col": "url", "settings_col": "metadata"}}
     },
     {
@@ -48,6 +48,29 @@
       "system_service": "lorkhanserver-worker",
       "startup_after_database": true,
       "uninstall_keeps_data": true
+    },
+    {
+      "id": "chim",
+      "name": "CHIM",
+      "aliases": ["chim4"],
+      "root": "/opt/dwemerdistro/sources/CHIM",
+      "database": "chim",
+      "repository": "https://github.com/Dwemer-Dynamics/CHIM.git",
+      "production_branch": "dev",
+      "development_branch": "dev",
+      "branches": ["dev"],
+      "assistant_php": false,
+      "logs": {"dir": "/var/log/chim-diagnostics",
+               "files": ["chim.log", "service.log", "output_to_plugin.log", "output_from_llm.log", "stt.log", "vision.log", "php-errors.log", "php-fpm.log", "apache-error.log", "apache-access.log"]},
+      "vhost": "chim.conf",
+      "port": 8100,
+      "service_script": "",
+      "deploy_script": "server/bin/distro-deploy.sh",
+      "deployed_root": "/opt/chim",
+      "system_service": "chim",
+      "startup_after_database": true,
+      "uninstall_keeps_data": true,
+      "php_minimum": "8.4"
     },
     {
       "id": "stobe",

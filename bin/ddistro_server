@@ -37,6 +37,7 @@ PRODUCT_ACL_DIRS=()
 PRODUCT_PROXY_BACKEND=""
 PRODUCT_PROXY_PEER_HEADER=""
 PRODUCT_PROXY_DENY_SOURCE=0
+PRODUCT_PHP_MINIMUM=""
 # Official products come from one registry. An installed copy reads only the root-owned file;
 # a checkout run (tests, development) reads the registry beside it.
 PRODUCTS_REGISTRY="/usr/local/lib/dwemerdistro/products.json"
@@ -288,6 +289,7 @@ require_root() {
 #   runtime_writable_dirs relative folders (nested allowed) that ensure_dialectic_runtime_permissions makes
 #                         group-writable by the app user and web server
 #   vhost_proxy           {"backend": loopback http URL, "peer_header_prefix", "deny_source"} Apache reverse proxy
+#   php_minimum           lowest shared PHP version ("8.4") that install, repair and update accept
 # Lorkhan's root stays under /opt/dwemerdistro/sources on purpose: keep source separate, because
 # Lorkhan's allowlisted runtime deploy must not delete its checkout.
 load_product_registry() {
@@ -311,14 +313,14 @@ try:
     reservations = registry.get("port_reservations", {})
     if type(reservations) is not dict:
         raise ValueError("port_reservations must map owners to port lists")
-    reserved_ports = set()
+    port_owners = {}
     for owner, ports in reservations.items():
         if not owner or type(ports) is not list or not ports:
             raise ValueError("each port reservation needs an owner and a list of ports")
         for port in ports:
-            if type(port) is not int or not 1024 <= port <= 65535 or port in reserved_ports:
+            if type(port) is not int or not 1024 <= port <= 65535 or port in port_owners:
                 raise ValueError(f"invalid or duplicate reserved port for {owner}")
-            reserved_ports.add(port)
+            port_owners[port] = owner
     package_name = re.compile(r"[a-z0-9][a-z0-9+.-]+")
     directory_name = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*")
 
@@ -351,9 +353,14 @@ try:
                     or not re.fullmatch(r"(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+", product["root"]):
                 raise ValueError(f"product {product.get('id')!r} has an invalid vhost_proxy value")
         # ddistro_doctor reads these; rejecting them here too keeps a bad entry failing closed.
+        # A product may use the ports reserved under its own id, never another owner's.
         background_port = product.get("background_port", 1)
-        if int(product["port"]) in reserved_ports or background_port in reserved_ports:
+        if port_owners.get(int(product["port"]), product["id"]) != product["id"] \
+                or port_owners.get(background_port, product["id"]) != product["id"]:
             raise ValueError(f"{product['id']} conflicts with a reserved port")
+        php_minimum = product.get("php_minimum", "")
+        if not isinstance(php_minimum, str) or not re.fullmatch(r"([1-9][0-9]?\.[0-9]{1,2})?", php_minimum):
+            raise ValueError(f"product {product.get('id')!r} has an invalid php_minimum value")
         if type(background_port) is not int or not 0 < background_port < 65536 \
                 or not re.fullmatch(r"(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+", str(product.get("health_path", "/x"))) \
                 or not re.fullmatch(r"[a-z_][a-z0-9_]*", str(product.get("doctor_core_table", "x"))):
@@ -371,7 +378,7 @@ try:
                   " ".join(declared(product, "requires_components", {"dotnet-sdk"}.__contains__)),
                   " ".join(data_dirs), " ".join(entry["path"] + "=" + entry["label"] for entry in acl_dirs),
                   proxy.get("backend", ""), proxy.get("peer_header_prefix", ""),
-                  "1" if proxy.get("deny_source", False) else "0"]
+                  "1" if proxy.get("deny_source", False) else "0", php_minimum]
         if not isinstance(product.get("uninstall_keeps_data", False), bool) \
                 or not re.fullmatch(r"[a-z][a-z0-9]*", fields[0]) or any(
                 not isinstance(field, str) or re.search(r"[\x00-\x1f]", field) for field in fields):
@@ -401,7 +408,7 @@ select_product() {
         PRODUCT_DEV_BRANCH PRODUCT_VHOST PRODUCT_PORT PRODUCT_SERVICE_SCRIPT PRODUCT_RUNTIME_EXECUTABLE \
         PRODUCT_RUNTIME_VERSION_FILE PRODUCT_UNINSTALL_KEEPS_DATA PRODUCT_DEPLOY_SCRIPT PRODUCT_DEPLOYED_ROOT \
         PRODUCT_SYSTEM_SERVICE unstable PRODUCT_NAME apt_requires components data_dirs acl_dirs \
-        PRODUCT_PROXY_BACKEND PRODUCT_PROXY_PEER_HEADER PRODUCT_PROXY_DENY_SOURCE <<< "$record"
+        PRODUCT_PROXY_BACKEND PRODUCT_PROXY_PEER_HEADER PRODUCT_PROXY_DENY_SOURCE PRODUCT_PHP_MINIMUM <<< "$record"
     PRODUCT_UNSTABLE="$unstable"
     read -r -a PRODUCT_APT_REQUIRES <<< "$apt_requires"
     read -r -a PRODUCT_COMPONENTS <<< "$components"
@@ -741,6 +748,17 @@ ensure_pgvector() {
     fi
     [ -x "$helper" ] || fail "Portable pgvector helper is unavailable."
     "$helper" >/dev/null || fail "Portable pgvector setup failed."
+}
+
+# A product declaring php_minimum is refused before any change while the shared PHP is older,
+# for example on Debian 12 (PHP 8.2) when it needs Debian 13 (PHP 8.4).
+require_product_php() {
+    local current
+    [ -n "$PRODUCT_PHP_MINIMUM" ] || return 0
+    current="$(php -n -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;' 2>/dev/null)" || current=""
+    if [ -z "$current" ] || [ "$(printf '%s\n%s\n' "$PRODUCT_PHP_MINIMUM" "$current" | sort -V | head -n 1)" != "$PRODUCT_PHP_MINIMUM" ]; then
+        fail "$PRODUCT_NAME needs PHP $PRODUCT_PHP_MINIMUM or newer, which DwemerDistro has on Debian 13. This distro has PHP ${current:-none}. Use Upgrade DwemerDistro in the launcher first. Nothing was changed." 69
+    fi
 }
 
 # Install, repair and update deploy and migrate PHP code, so they require the fixed shared
@@ -1915,6 +1933,7 @@ case "$COMMAND" in
         require_root "$COMMAND" "$PRODUCT" --branch "$BRANCH_CHOICE"
         acquire_operation_lock
         BRANCH=$(resolve_branch "$BRANCH_CHOICE") || exit $?
+        require_product_php
         require_php_security
         start_postgres
         case "$COMMAND" in

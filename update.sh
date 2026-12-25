@@ -445,16 +445,40 @@ print(error if isinstance(error, str) else "")' 2>/dev/null)"
 fi
 # Enable installed shared-key adapters only after their central deletion guard is ready; never import user keys here.
 if [ "${DDISTRO_KEYS_IMAGE_BUILD:-}" != 1 ] && ! /usr/local/bin/ddistro_keys prepare-legacy >/dev/null; then
-    printf "${YELLOW}[WARNING] Shared API Keys setup is not ready. Existing keys are preserved; update CHIM 4 and the server adapters, then retry Update Distro.${NC}\n"
+    printf "${YELLOW}[WARNING] Shared API Keys setup is not ready. Existing keys are preserved; update CHIM and the server adapters, then retry Update Distro.${NC}\n"
 fi
-# CHIM 4 (chim4) uses the local Assistant API as a web client (ASSISTANT_API.md "Web operations"). Provision its
+# CHIM (chim) uses the local Assistant API as a web client (ASSISTANT_API.md "Web operations"). Provision its
 # token once when chim is installed; an existing token file is never rotated here, and images never get one.
-CHIM_ASSISTANT_TOKEN=/etc/dwemerdistro/assistant-clients/chim4.token
+CHIM_ASSISTANT_TOKEN=/etc/dwemerdistro/assistant-clients/chim.token
+CHIM_LEGACY_ASSISTANT_TOKEN=/etc/dwemerdistro/assistant-clients/chim4.token
 if [ "${DDISTRO_KEYS_IMAGE_BUILD:-}" != 1 ] && [ -d /opt/chim ] && id -u www-data >/dev/null 2>&1 \
     && [ ! -e "$CHIM_ASSISTANT_TOKEN" ] && [ ! -L "$CHIM_ASSISTANT_TOKEN" ]; then
-    CURRENT_STEP="provisioning the CHIM 4 Assistant client"
-    if ! /usr/local/bin/ddistro_api register chim4 --kind web --token-file "$CHIM_ASSISTANT_TOKEN" --group www-data >/dev/null 2>&1 7<&-; then
-        printf "${YELLOW}[WARNING] CHIM 4 could not be registered with the local Assistant API. Distro operations from CHIM 4 stay unavailable; retry Update Distro.${NC}\n"
+    CURRENT_STEP="provisioning the CHIM Assistant client"
+    if ! /usr/local/bin/ddistro_api register chim --kind web --token-file "$CHIM_ASSISTANT_TOKEN" --group www-data >/dev/null 2>&1 7<&-; then
+        printf "${YELLOW}[WARNING] CHIM could not be registered with the local Assistant API. Distro operations from CHIM stay unavailable; retry Update Distro.${NC}\n"
+    fi
+fi
+# Before the chim product id, CHIM was registered as chim4. Once chim is registered, give it chim4's tool callback
+# (unless chim already has one), then revoke chim4 and remove its token. Nothing changes while either client is missing.
+if [ "${DDISTRO_KEYS_IMAGE_BUILD:-}" != 1 ] && [ -f "$CHIM_ASSISTANT_TOKEN" ] && [ ! -L "$CHIM_ASSISTANT_TOKEN" ] \
+    && CHIM_LEGACY_CALLBACK="$(/usr/bin/python3 -I - 2>/dev/null <<'PY'
+import json, sqlite3, sys
+db = sqlite3.connect("file:/var/lib/dwemerdistro/assistant/api/state.sqlite3?mode=ro", uri=True)
+rows = dict(db.execute("SELECT id, callback FROM clients WHERE id IN ('chim', 'chim4') AND kind = 'web'").fetchall())
+if set(rows) != {"chim", "chim4"}:
+    sys.exit(1)
+callback = json.loads(rows["chim4"]) if rows["chim4"] and not rows["chim"] else None
+print(f"{int(callback['port'])} {callback['path']}" if callback else "")
+PY
+)"; then
+    CURRENT_STEP="moving the CHIM Assistant client from chim4 to chim"
+    read -r CHIM_CALLBACK_PORT CHIM_CALLBACK_PATH <<< "$CHIM_LEGACY_CALLBACK"
+    if { [ -z "${CHIM_CALLBACK_PORT:-}" ] || /usr/local/bin/ddistro_api callback chim --port "$CHIM_CALLBACK_PORT" \
+            --path "$CHIM_CALLBACK_PATH" >/dev/null 2>&1 7<&-; } \
+        && /usr/local/bin/ddistro_api revoke chim4 >/dev/null 2>&1 7<&-; then
+        rm -f -- "$CHIM_LEGACY_ASSISTANT_TOKEN"
+    else
+        printf "${YELLOW}[WARNING] The CHIM Assistant client could not be moved from chim4 to chim. chim4 is kept; retry Update Distro.${NC}\n"
     fi
 fi
 # Shared key references resolve at request time; do not synchronize legacy copies.

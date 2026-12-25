@@ -23,9 +23,9 @@ ddistro service restart <service>                                 # root only, s
 ddistro service status <service> | service list                   # read-only, see Service restart
 ```
 
-Products are the five `ddistro_server` products: `herika` (aliases `chim`, `skyrim`),
-`lorkhan`, `stobe` (`kenshi`), `dialectic` (`fnv`, `ttw`), and `reign`. Aliases are exact,
-lowercase matches. `--json` and `--request-id ID` may appear anywhere.
+Products are the six `ddistro_server` products: `herika` (alias `skyrim`), `lorkhan`,
+`chim` (`chim4`, accepted for one release), `stobe` (`kenshi`), `dialectic` (`fnv`, `ttw`), and
+`reign`. Aliases are exact, lowercase matches. `--json` and `--request-id ID` may appear anywhere.
 
 ## JSON output
 
@@ -181,7 +181,7 @@ match was left out by `--lines` or the byte bound. A plain tail (no filter) is u
 `changes` commands run the root-only `/usr/local/bin/ddistro_changes` (installed root-owned
 `0755`, trust-checked like `ddistro_server`). Its stdout is one JSON document
 `{"schema_version": 1, "ok", "data", "error"}` whose error code matches its exit code; the
-CLI validates it and returns `data` or `error` unchanged. Only `herika` (`chim`, `skyrim`)
+CLI validates it and returns `data` or `error` unchanged. Only `herika` (`skyrim`)
 at `/var/www/html/HerikaServer` is editable; other products are `unsupported`.
 
 - `prepare` returns `{task_id, workspace, product, files}`. Each `--path` is an existing
@@ -272,7 +272,7 @@ that is an explicit `install_assistant_runtime` run as root.
 
 ## Model assignments
 
-`models herika` (aliases `chim`, `skyrim`; also available for `lorkhan`, `stobe`, and `dialectic`) reports the
+`models herika` (alias `skyrim`; also available for `lorkhan`, `stobe`, and `dialectic`) reports the
 server connector assigned to each role of each configured profile. These are configured profile
 assignments, not necessarily the profile an NPC is using. STOBE uses its own connector names and roles.
 `models reign` reads configured model fields from ReignServer settings. During distro maintenance,

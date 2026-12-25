@@ -101,13 +101,16 @@ CHIM 4's database name is installation configuration, so enrollment is explicit 
 `echo '{"database":"<name>"}' | sudo ddistro_keys prepare-chim`. The name must be lower-case and must
 not be a maintenance database, `synth`, a `custom_*` database, the shared store or any database of
 another Core product or registered consumer. In that database `doctrine_migration_versions` must
-record `Chim\Migrations\Version20261027132500`, `core_api_badge` must be a plain table without row
+record `Chim\Migrations\Version00000000000001` (the release baseline) or, on an install from before
+it, `Chim\Migrations\Version20261027132500`; `core_api_badge` must be a plain table without row
 security that has `id`, `label` and nullable `shared_key_id`, and the server's deparsed view definition
 (`pg_get_viewdef` with `search_path` `pg_catalog`) must equal that exact projection in its PostgreSQL 15
 or 16+ form; naming only the three columns is not enough. The shared metadata role must not be able to
 read `api_key`, write either relation or use their owner role. Core then grants the role `CONNECT`, schema
 `USAGE` and `SELECT` on the view only, re-checks those limits, checks that it can read the view and
-registers `chim4`. A changed database is refused. `prepare-legacy` only re-grants an enrolled database; it
+registers `chim`. An entry registered as `chim4` before the `chim` product id keeps its database and
+is renamed to `chim` by the next `prepare-legacy` or `prepare-chim`; until then the guard reads it as
+`chim`. A changed database is refused. `prepare-legacy` only re-grants an enrolled database; it
 never enrolls one, and an unavailable database keeps its entry so deletion fails closed.
 
 Deletion counts every badge holding the key, used by a connector or not. CHIM 4 checks `CAPABILITIES` for
