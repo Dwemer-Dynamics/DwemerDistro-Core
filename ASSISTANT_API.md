@@ -78,9 +78,11 @@ The token is never printed. It is written atomically, as the only content of the
 file, root:GROUP 0640; the folder is root:GROUP 0750 and is created if missing.
 Token files live only in `/etc/dwemerdistro/assistant-clients/`. Running register
 again for a web client rotates its token. A chat client of the same name is
-refused (revoke it first); `revoke` does not delete the token file. `update.sh`
-registers `chim` once when `/opt/chim` and `www-data` exist and its token file
-is missing; it never rotates an existing token, and a failure only warns. CHIM was
+refused (revoke it first); `revoke` does not delete the token file. `ddistro_server`
+install, repair and update of a product that declares `assistant_callback` (`chim`)
+register it once, while its token file is missing, and set its callback to that path on
+the product's port. `update.sh` also registers `chim` once when `/opt/chim` and `www-data`
+exist and its token file is missing. Neither rotates an existing token, and a failure only warns. CHIM was
 registered as `chim4` before the `chim` product id: once `chim` exists, `update.sh`
 gives it `chim4`'s callback (unless `chim` has one), then revokes `chim4` and removes
 `chim4.token`. A failed step keeps `chim4` and only warns.

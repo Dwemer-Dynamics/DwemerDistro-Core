@@ -38,6 +38,8 @@ PRODUCT_PROXY_BACKEND=""
 PRODUCT_PROXY_PEER_HEADER=""
 PRODUCT_PROXY_DENY_SOURCE=0
 PRODUCT_PHP_MINIMUM=""
+PRODUCT_ASSISTANT_CALLBACK=""
+PRODUCT_PACKAGES_READY=0
 # Official products come from one registry. An installed copy reads only the root-owned file;
 # a checkout run (tests, development) reads the registry beside it.
 PRODUCTS_REGISTRY="/usr/local/lib/dwemerdistro/products.json"
@@ -290,6 +292,8 @@ require_root() {
 #                         group-writable by the app user and web server
 #   vhost_proxy           {"backend": loopback http URL, "peer_header_prefix", "deny_source"} Apache reverse proxy
 #   php_minimum           lowest shared PHP version ("8.4") that install, repair and update accept
+#   assistant_callback    tool callback path on the product's port; the product is then a web client of the local
+#                         Assistant API named by its id, registered once with <id>.token for www-data
 # Lorkhan's root stays under /opt/dwemerdistro/sources on purpose: keep source separate, because
 # Lorkhan's allowlisted runtime deploy must not delete its checkout.
 load_product_registry() {
@@ -361,6 +365,9 @@ try:
         php_minimum = product.get("php_minimum", "")
         if not isinstance(php_minimum, str) or not re.fullmatch(r"([1-9][0-9]?\.[0-9]{1,2})?", php_minimum):
             raise ValueError(f"product {product.get('id')!r} has an invalid php_minimum value")
+        assistant_callback = product.get("assistant_callback", "")
+        if not isinstance(assistant_callback, str) or ".." in assistant_callback                 or not re.fullmatch(r"(/[A-Za-z0-9._~/-]{0,255})?", assistant_callback):
+            raise ValueError(f"product {product.get('id')!r} has an invalid assistant_callback value")
         if type(background_port) is not int or not 0 < background_port < 65536 \
                 or not re.fullmatch(r"(/[A-Za-z0-9_][A-Za-z0-9_.-]*)+", str(product.get("health_path", "/x"))) \
                 or not re.fullmatch(r"[a-z_][a-z0-9_]*", str(product.get("doctor_core_table", "x"))):
@@ -378,7 +385,7 @@ try:
                   " ".join(declared(product, "requires_components", {"dotnet-sdk"}.__contains__)),
                   " ".join(data_dirs), " ".join(entry["path"] + "=" + entry["label"] for entry in acl_dirs),
                   proxy.get("backend", ""), proxy.get("peer_header_prefix", ""),
-                  "1" if proxy.get("deny_source", False) else "0", php_minimum]
+                  "1" if proxy.get("deny_source", False) else "0", php_minimum, assistant_callback]
         if not isinstance(product.get("uninstall_keeps_data", False), bool) \
                 or not re.fullmatch(r"[a-z][a-z0-9]*", fields[0]) or any(
                 not isinstance(field, str) or re.search(r"[\x00-\x1f]", field) for field in fields):
@@ -408,7 +415,7 @@ select_product() {
         PRODUCT_DEV_BRANCH PRODUCT_VHOST PRODUCT_PORT PRODUCT_SERVICE_SCRIPT PRODUCT_RUNTIME_EXECUTABLE \
         PRODUCT_RUNTIME_VERSION_FILE PRODUCT_UNINSTALL_KEEPS_DATA PRODUCT_DEPLOY_SCRIPT PRODUCT_DEPLOYED_ROOT \
         PRODUCT_SYSTEM_SERVICE unstable PRODUCT_NAME apt_requires components data_dirs acl_dirs \
-        PRODUCT_PROXY_BACKEND PRODUCT_PROXY_PEER_HEADER PRODUCT_PROXY_DENY_SOURCE PRODUCT_PHP_MINIMUM <<< "$record"
+        PRODUCT_PROXY_BACKEND PRODUCT_PROXY_PEER_HEADER PRODUCT_PROXY_DENY_SOURCE PRODUCT_PHP_MINIMUM         PRODUCT_ASSISTANT_CALLBACK <<< "$record"
     PRODUCT_UNSTABLE="$unstable"
     read -r -a PRODUCT_APT_REQUIRES <<< "$apt_requires"
     read -r -a PRODUCT_COMPONENTS <<< "$components"
@@ -960,6 +967,7 @@ bootstrap_database() {
     # receives the declared port as <PRODUCT>_HTTP_PORT.
     if [ -n "$PRODUCT_DEPLOY_SCRIPT" ]; then
         [ "$POSTGRES_PORT" = 5432 ] || fail "$PRODUCT bootstrap currently requires PostgreSQL port 5432."
+        install_product_packages
         env "${PRODUCT^^}_HTTP_PORT=$PRODUCT_PORT" bash "$PRODUCT_ROOT/$PRODUCT_DEPLOY_SCRIPT" "$PRODUCT_ROOT" \
             || fail "$PRODUCT bootstrap/deployment failed; configuration and player data were retained. Use Repair."
         return
@@ -1543,12 +1551,36 @@ run_product_service() {
         bash "$hook" "$@" 7<&- || fail "$PRODUCT service operation failed: $1"
 }
 
+# The declared Debian packages, once per command; a deploy script needs them before it runs.
+install_product_packages() {
+    [ "$PRODUCT_PACKAGES_READY" = 0 ] && [ "${#PRODUCT_APT_REQUIRES[@]}" -gt 0 ] || return 0
+    apt-get update -qq && apt-get install -y --no-install-recommends "${PRODUCT_APT_REQUIRES[@]}" || fail "Could not prepare $PRODUCT_NAME system packages."
+    PRODUCT_PACKAGES_READY=1
+}
+
+# Registers a product that declares assistant_callback as a web client of the local Assistant API, with its tool
+# callback on the product's port. Only a missing token file registers, so an existing token is never rotated and a
+# callback that root changed later is kept. A failure warns: the product works without Distro operations.
+register_assistant_client() {
+    local token="/etc/dwemerdistro/assistant-clients/$PRODUCT.token"
+    [ -n "$PRODUCT_ASSISTANT_CALLBACK" ] && [ ! -e "$token" ] && [ ! -L "$token" ] || return 0
+    if [ ! -x /usr/local/bin/ddistro_api ] || ! id -u www-data >/dev/null 2>&1; then
+        info "$PRODUCT_NAME was not registered with the local Assistant API, which is not installed; Update DwemerDistro adds it."
+        return 0
+    fi
+    if /usr/local/bin/ddistro_api register "$PRODUCT" --kind web --token-file "$token" --group www-data >/dev/null 2>&1 7<&-         && /usr/local/bin/ddistro_api callback "$PRODUCT" --port "$PRODUCT_PORT" --path "$PRODUCT_ASSISTANT_CALLBACK" >/dev/null 2>&1 7<&-; then
+        ok "$PRODUCT_NAME is registered with the local Assistant API."
+        return 0
+    fi
+    # Without its callback the client is undone, so the next Repair registers it again.
+    /usr/local/bin/ddistro_api revoke "$PRODUCT" >/dev/null 2>&1 7<&- && rm -f -- "$token"
+    info "$PRODUCT_NAME could not be registered with the local Assistant API. Its Distro operations stay unavailable; use Repair to retry."
+}
+
 setup_product_service() {
     # Root setup comes only from the product's registry declarations (validated when the registry loads).
     local directory entry label path component
-    if [ "${#PRODUCT_APT_REQUIRES[@]}" -gt 0 ]; then
-        apt-get update -qq && apt-get install -y --no-install-recommends "${PRODUCT_APT_REQUIRES[@]}" || fail "Could not prepare $PRODUCT_NAME system packages."
-    fi
+    install_product_packages
     if [ "${#PRODUCT_SERVICE_DATA_DIRS[@]}" -gt 0 ]; then
         for path in "$PRODUCT_ROOT" "${PRODUCT_SERVICE_DATA_DIRS[@]/#/$PRODUCT_ROOT/}"; do
             [ ! -L "$path" ] || fail "Redirected service directories are unsupported."
@@ -1578,6 +1610,7 @@ setup_product_service() {
     done
     global_keys_enroll || true
     run_product_service setup
+    register_assistant_client
 }
 
 install_product() {
