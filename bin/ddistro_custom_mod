@@ -1507,7 +1507,8 @@ def assign_websocket_port(entry):
 
 
 def registry_entries():
-    """Every readable registry entry, removed ones included."""
+    """Every registry entry, removed ones included. A damaged one stops the caller, which would otherwise
+    leave that mod's private folders open or give its port away."""
     entries = []
     try:
         names = sorted(os.listdir(REGISTRY_ROOT))
@@ -1517,19 +1518,21 @@ def registry_entries():
         if name.endswith(".json") and not name.startswith("."):
             try:
                 entries.append(read_entry(name[:-5], include_unregistered=True))
-            except ModError:
-                continue
+            except ModError as error:
+                raise ModError(f"{REGISTRY_ROOT}/{name} is damaged: {error} Repair or restore that file first. "
+                               "Nothing was changed.")
     return entries
 
 
-def web_mods(pending=None):
+def web_mods(pending=None, arriving=None):
     """web_mod_rules arguments of every registered mod (removed ones too) with a web block.
 
-    pending is an entry being installed or restored; it replaces its registered version.
+    pending is an entry being installed or restored; it replaces its registered version. arriving is a
+    registered entry as it will be after a move, and is served beside its present version.
     """
     entries = [entry for entry in registry_entries() if not pending or entry["id"] != pending["id"]]
     mods = []
-    for entry in entries + ([pending] if pending else []):
+    for entry in entries + [extra for extra in (pending, arriving) if extra]:
         try:
             web = parse_web(entry.get("web"))
             if web:
@@ -1727,7 +1730,7 @@ def apply_apache(reload, port, restart=False):
             time.sleep(0.2)
 
 
-def setup_web(pending=None):
+def setup_web(pending=None, arriving=None):
     """Create or move this manager's own listener; repeatable, needs root and the lock.
 
     pending is the entry of a mod being installed, so its private folders are denied before they exist.
@@ -1757,7 +1760,7 @@ def setup_web(pending=None):
         named_aliases = soulkiller_aliases(read_entry(SOULKILLER_ID, include_unregistered=True))
     except ModError:
         named_aliases = []
-    web = web_mods(pending)
+    web = web_mods(pending, arriving)
     text = web_site_text(port, read_protected_projects(), *web_locations(), named_aliases=named_aliases,
                          bind=bind, web=web)
     conflict = apache_conflict(port, site)
@@ -2452,8 +2455,9 @@ def command_migrate_root(args):
         target = backup_for_move(entry)
         try:
             protect_root(name)
-            setup_web()  # the destination is denied everywhere before anything appears there
-            wait_for_root_grant(entry["id"], name)
+            # The destination is denied everywhere before anything appears there.
+            setup_web(arriving=dict(entry, server_folder=name))
+            wait_for_root_grant(entry, name)
             record = move_record(entry, name, target, source)
             write_entry(dict(entry, migration=record))
         except (OSError, ModError) as error:
@@ -2487,15 +2491,17 @@ RELOAD_CONFIRMATIONS = 3
 ROOT_PROBES = (".git/HEAD", "config/config.php", "lib/", "config.json", "server/config/config.php")
 
 
-def wait_for_root_grant(mod_id, name):
+def wait_for_root_grant(entry, name):
     """Until Apache answers with the config that grants and protects the still-missing /<name>.
 
     A graceful reload returns before its children serve, and the custom port was already open, so
     neither proves anything. The old config denies all of /<name> (403); the new one grants it, so an
-    unknown path is 404 while each protected path stays 403. Several fresh connections in a row must agree.
+    unknown path (in a public folder, if the mod declares those) is 404 while each protected path stays 403.
+    Several fresh connections in a row must agree.
     """
-    base = route_base(mod_id, name)
-    nonce = "ddistro-reload-" + secrets.token_hex(8)
+    base = route_base(entry["id"], name)
+    web = parse_web(entry.get("web"))
+    nonce = (web["public"][0] + "/" if web else "") + "ddistro-reload-" + secrets.token_hex(8)
     expected = [404] + [403] * len(ROOT_PROBES)
     deadline, agreed = time.monotonic() + RELOAD_TIMEOUT, 0
     while True:

@@ -1182,7 +1182,7 @@ class RegistryLifecycleTests(unittest.TestCase):
             os.makedirs(target, exist_ok=True)
             return target
 
-        def setup_web():
+        def setup_web(arriving=None):
             calls.append(("setup-web", sorted(os.listdir(mod.WEB_ROOT))))
             alias = bool(mod.read_entry("example-server").get("legacy_route"))
             apache.update(pending={"grant": True, "alias": alias}, lag=reload_lag)
