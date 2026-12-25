@@ -6,7 +6,7 @@ Fresh distribution payloads do not include HerikaServer, StobeServer, DialecticS
 
 ## Reserved server ports
 
-The product registry in [etc/dwemerdistro-products.json](etc/dwemerdistro-products.json) assigns dedicated TCP ports under `port_reservations`. Core refuses overlapping product assignments and rejects registered service checks on these ports even when the server is stopped. Only the product whose id owns a reservation may use its ports; the `chim` product owns 8100 to 8109. Reservations do not start listeners or change firewall rules.
+The product registry in [etc/dwemerdistro-products.json](etc/dwemerdistro-products.json) assigns dedicated TCP ports under `port_reservations`. Core refuses overlapping product assignments and rejects registered service checks on these ports even when the server is stopped. Only the product whose id owns a reservation may use its ports. Reservations do not start listeners or change firewall rules.
 
 | TCP port | CHIM service |
 | ---: | --- |
@@ -14,6 +14,20 @@ The product registry in [etc/dwemerdistro-products.json](etc/dwemerdistro-produc
 | 8101 | WebSocket backend |
 | 8102 | Internal notification HTTP API |
 | 8103 to 8109 | Reserved for future CHIM services |
+
+Each product gets a block of 10 ports. 8180 to 8189 are skipped because ComfyUI uses 8188.
+
+| Owner id | TCP ports | Product |
+| --- | ---: | --- |
+| `chim` | 8100 to 8109 | CHIM (4), detailed above |
+| `synth` | 8110 to 8119 | SYNTH |
+| `unity` | 8120 to 8129 | UNITY |
+| `stobe_meitou` | 8130 to 8139 | STOBE MEITOU |
+| `dialectic2` | 8140 to 8149 | DIALECTIC 2 |
+| `lorkhan2` | 8150 to 8159 | LORKHAN 2 |
+| `welkynd` | 8160 to 8169 | WELKYND |
+| `soulkiller` | 8170 to 8179 | SOULKILLER |
+| `yeoman` | 8190 to 8199 | YEOMAN |
 
 Legacy HerikaServer and the dashboard keep 8081. Lorkhan keeps 8090. See the [assistant callback setup](ASSISTANT_API.md) when moving an existing CHIM installation.
 
