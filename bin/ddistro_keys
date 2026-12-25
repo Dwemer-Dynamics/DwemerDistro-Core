@@ -379,7 +379,8 @@ def prepare_chim(role, env, entries, warnings, requested):
         if prior and prior['database'] != requested:
             raise Refusal('A registered server database changed; preserve and repair its existing references first')
         others = {entry.get('database') for name, entry in entries.items() if name != 'chim'}
-        others.update(access_policy().DB_PRODUCTS.values())
+        # The registry's chim product names the database CHIM itself uses.
+        others.update(database for product, database in access_policy().DB_PRODUCTS.items() if product != 'chim')
         if (requested in CHIM_RESERVED or requested in others or requested.startswith('custom_')
                 or requested == env.get('CHIM_SHARED_DB_NAME')):
             raise Refusal('This database belongs to another server; enter the database CHIM is configured to use')
