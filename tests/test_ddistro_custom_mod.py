@@ -26,6 +26,7 @@ mod = importlib.util.module_from_spec(_spec)
 _loader.exec_module(mod)
 # Never read the machine's /etc/dwemerdistro_services.conf; parse_custom_port is tested directly.
 mod.CUSTOM_PORT = mod.CUSTOM_PORT_DEFAULT
+mod.CUSTOM_BIND = mod.CUSTOM_BIND_DEFAULT
 EXAMPLE_SERVER = None
 
 MANIFEST = {
@@ -312,6 +313,31 @@ class ManifestTests(unittest.TestCase):
                 mod.parse_manifest(manifest(setup=dict(MANIFEST["setup"], service_script=bad)))
         with self.assertRaises(mod.ModError):
             mod.parse_manifest(manifest(setup=dict(MANIFEST["setup"], start_command="scripts/service.sh")))
+
+    def test_optional_web_section_serves_only_public_folders(self):
+        web = {"public": ["api", "ui/public"], "front_controllers": ["api/index.php"], "websocket": "api/v1/ws"}
+        changes = {"dashboard_path": "ui/public/", "health_path": "api/health.php", "web": web,
+                   "requirements": {"php": "8.4", "postgresql": True}}
+        parsed = mod.parse_manifest(manifest(**changes))
+        self.assertEqual(parsed["web"], web)
+        self.assertIsNone(mod.parse_manifest(manifest())["web"])
+        for bad in ({}, {"public": []}, {"public": ["../x"]}, dict(web, websocket="lib/ws"),
+                    dict(web, front_controllers=["lib/index.php"]), dict(web, extra=1), {"public": ["ui/public"]}):
+            with self.assertRaises(mod.ModError):
+                mod.parse_manifest(manifest(**dict(changes, web=bad)))
+        text = mod.web_site_text(19000, bind="0.0.0.0", web=[
+            ("/var/www/html/DemoServer", ["/DemoServer"], web, "ui/public/", 28200)])
+        self.assertIn("\nListen 0.0.0.0:19000\n", text)
+        self.assertIn('ProxyPass "/DemoServer/api/v1/ws" "ws://127.0.0.1:28200/ws"', text)
+        rule = re.compile([line for line in text.splitlines() if "<LocationMatch" in line][-1].split('"')[1])
+        for path in ("", "/", "/composer.json", "/lib/x.php", "/ui/templates/a.twig", "/apix", "//core/x"):
+            self.assertTrue(rule.search("/DemoServer" + path), path)
+        for path in ("/api", "/api/v1/ws", "/ui/public/", "/ui/public/index.php"):
+            self.assertFalse(rule.search("/DemoServer" + path), path)
+        for text, bind in (("", "127.0.0.1"), ("CUSTOM_MODS_BIND=0.0.0.0\n", "0.0.0.0")):
+            self.assertEqual(mod.parse_custom_bind(text), bind)
+        with self.assertRaises(mod.ModError):
+            mod.parse_custom_bind("CUSTOM_MODS_BIND=192.168.1.2")
 
     def test_optional_assets(self):
         self.assertEqual(mod.parse_manifest(manifest())["assets"], {})
@@ -1092,7 +1118,7 @@ class RegistryLifecycleTests(unittest.TestCase):
         class Result:
             returncode = 0
 
-        def rejected(reload, port):
+        def rejected(reload, port, restart=False):
             raise mod.ModError("Apache rejected the custom mod listener on port 19000.")
         mod.require_root = mod.acquire_lock = lambda: None
         mod.apache_running = lambda: False
@@ -1105,7 +1131,7 @@ class RegistryLifecycleTests(unittest.TestCase):
             self.assertIn("saved but not active", str(caught.exception))
             self.assertEqual(mod.read_protected_projects(), ["kag-proj"])
             self.assertFalse(os.path.lexists(site))
-            mod.apply_apache = lambda reload, port: None
+            mod.apply_apache = lambda reload, port, restart=False: None
             # The explicit retry without the flag applies the saved list.
             mod.command_setup_web({})
             with open(site) as handle:
@@ -1156,7 +1182,7 @@ class RegistryLifecycleTests(unittest.TestCase):
             os.makedirs(target, exist_ok=True)
             return target
 
-        def setup_web():
+        def setup_web(arriving=None):
             calls.append(("setup-web", sorted(os.listdir(mod.WEB_ROOT))))
             alias = bool(mod.read_entry("example-server").get("legacy_route"))
             apache.update(pending={"grant": True, "alias": alias}, lag=reload_lag)
