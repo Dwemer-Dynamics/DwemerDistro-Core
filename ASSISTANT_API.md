@@ -66,21 +66,26 @@ configuration permissions requires an explicit future typed adapter and policy.
 
 ## Web operations
 
-A local web server (CHIM 4, `chim4`) can also run Core's typed distro operations
+A local web server (CHIM, `chim`) can also run Core's typed distro operations
 after its own user approves each one. Register it as a `web` client:
 
 ```sh
-ddistro_api register chim4 --kind web \
-  --token-file /etc/dwemerdistro/assistant-clients/chim4.token --group www-data
+ddistro_api register chim --kind web \
+  --token-file /etc/dwemerdistro/assistant-clients/chim.token --group www-data
 ```
 
 The token is never printed. It is written atomically, as the only content of the
 file, root:GROUP 0640; the folder is root:GROUP 0750 and is created if missing.
 Token files live only in `/etc/dwemerdistro/assistant-clients/`. Running register
 again for a web client rotates its token. A chat client of the same name is
-refused (revoke it first); `revoke` does not delete the token file. `update.sh`
-registers `chim4` once when `/opt/chim` and `www-data` exist and its token file
-is missing; it never rotates an existing token, and a failure only warns.
+refused (revoke it first); `revoke` does not delete the token file. `ddistro_server`
+install, repair and update of a product that declares `assistant_callback` (`chim`)
+register it once, while its token file is missing, and set its callback to that path on
+the product's port. `update.sh` also registers `chim` once when `/opt/chim` and `www-data`
+exist and its token file is missing. Neither rotates an existing token, and a failure only warns. CHIM was
+registered as `chim4` before the `chim` product id: once `chim` exists, `update.sh`
+gives it `chim4`'s callback (unless `chim` has one), then revokes `chim4` and removes
+`chim4.token`. A failed step keeps `chim4` and only warns.
 
 A web client keeps `chat` and adds `operations`. Only web clients may call these;
 chat clients get 403 `permission_denied`.
@@ -124,8 +129,8 @@ and the client supplies tools and a front end.
 Root sets the client's tool callback once. It is a loopback port and a path, never a URL from the client:
 
 ```sh
-ddistro_api callback chim4 --port 8100 --path /chim/api/v1/assistant/tool
-ddistro_api callback chim4 --clear
+ddistro_api callback chim --port 8100 --path /chim/api/v1/assistant/tool
+ddistro_api callback chim --clear
 ```
 
 | Method/path | Body/result |
