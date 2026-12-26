@@ -84,7 +84,8 @@
       "php_minimum": "8.4",
       "apt_requires": ["php-cli", "php-pgsql", "php-gd", "php-curl", "php-mbstring", "php-zip", "php-intl", "php-xml",
                        "libapache2-mod-php", "postgresql-17-pgvector", "composer", "rsync", "ffmpeg"],
-      "assistant_callback": "/chim/api/v1/assistant/tool"
+      "assistant_callback": "/chim/api/v1/assistant/tool",
+      "dashboard_path": "/chim/ui/"
     },
     {
       "id": "stobe",

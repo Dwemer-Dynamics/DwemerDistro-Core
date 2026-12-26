@@ -31,6 +31,8 @@ Each product gets a block of 10 ports. 8180 to 8189 are skipped because ComfyUI 
 
 Legacy HerikaServer and the dashboard keep 8081. Lorkhan keeps 8090. See the [assistant callback setup](ASSISTANT_API.md) when moving an existing CHIM installation.
 
+A product can set `dashboard_path` (for example `"/chim/ui/"`) in the registry. When that product is installed, server start opens `http://<server IP>:<port><dashboard_path>` in place of the Dwemer Dashboard. With none installed, the Dwemer Dashboard opens as before. The launcher's dashboard setting still turns the browser launch off.
+
 ## Reign and UTF-8
 
 The launcher's **Rollback ReignServer** action uses `ddistro_server rollback-list reign` and `ddistro_server rollback reign <retained-version-id>`. Only retained builds whose manifest, lowercase database name, and schema compatibility were verified while running are offered. `rollback-metadata` lives beside the retained runtime directories. Every activation records the previous/current compatible builds; older builds without database-name/schema reporting are excluded. Rollback validates the artifact inventory and checks the current database schema again, preserves campaigns/settings/databases, and restores the prior runtime if startup fails. The source checkout and update channel stay unchanged.
