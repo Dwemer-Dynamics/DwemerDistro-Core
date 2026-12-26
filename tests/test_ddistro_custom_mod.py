@@ -339,6 +339,70 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaises(mod.ModError):
             mod.parse_custom_bind("CUSTOM_MODS_BIND=192.168.1.2")
 
+    def test_web_port_must_be_reserved_for_the_mod_and_gets_its_own_listener(self):
+        sk = {"id": "edgerunner-ai-framework", "server_folder": "SoulkillerServer"}
+        parsed = mod.parse_manifest(manifest(web={"port": 8170}, **sk))
+        self.assertEqual(parsed["web"], {"public": [], "front_controllers": [], "websocket": "", "port": 8170})
+        with_public = {"public": ["ui", "api"], "port": 8179}
+        self.assertEqual(mod.parse_manifest(manifest(web=with_public, health_path="api/health.php", **sk))["web"]["port"], 8179)
+        for bad in (8180, 8100, 19000, 28200, "8170", True, 8170.0, None, -1):
+            with self.assertRaises(mod.ModError, msg=bad):
+                mod.parse_manifest(manifest(web={"port": bad}, **sk))
+        with self.assertRaises(mod.ModError):  # another mod's block
+            mod.parse_manifest(manifest(web={"port": 8170}))
+        with self.assertRaises(mod.ModError):  # a stored port is re-checked against its owner
+            mod.parse_web({"port": 8170}, "example-server")
+        with self.assertRaises(mod.ModError):  # front controllers still need a public folder
+            mod.parse_manifest(manifest(web={"port": 8170, "front_controllers": ["ui/index.php"]}, **sk))
+        data = json.loads(manifest(web={"port": 8170}, **sk))
+        data.update(schema_version=2, game={"id": "test", "name": "Test", "executable": "test.exe"},
+                    distribution={"server": {"root": "server", "include": ["**"]},
+                                  "client": {"include": ["**"], "install": {"profile": "game-directory",
+                                                                            "path": "mods/test", "config_path": "c.json"}}})
+        self.assertEqual(mod.parse_manifest(json.dumps(data))["web"]["port"], 8170)
+
+        folder = "/var/www/html/SoulkillerServer"
+        other = ("/var/www/html/DemoServer", ["/DemoServer"], {"public": ["api"], "front_controllers": [], "websocket": "api/ws"},
+                 "api/", 28200)
+        plain = mod.web_site_text(19000, roots=["DemoServer", "SoulkillerServer"], web=[other])
+        self.assertEqual(plain.count("<VirtualHost"), 1)
+        text = mod.web_site_text(19000, roots=["DemoServer", "SoulkillerServer"],
+                                 named_aliases=[("EdgerunnerAIFrameworkServer", folder)],
+                                 web=[other, (folder, ["/SoulkillerServer"], parsed["web"], "ui/", 0)])
+        shared, dedicated = text.split("</VirtualHost>\n")[:2]
+        self.assertEqual(text.count("\nListen "), 2)
+        self.assertNotIn("8170", shared)
+        self.assertTrue(dedicated.startswith("Listen 127.0.0.1:8170\n<VirtualHost 127.0.0.1:8170>\n"))
+        self.assertTrue(mod.config_uses_port(text, 8170))
+        self.assertIn(f'\tAlias "/EdgerunnerAIFrameworkServer" "{folder}"\n', dedicated)
+        grant = re.compile(re.search(r'<LocationMatch "([^"]+)">\n\t\tRequire all granted', dedicated).group(1))
+        for path in ("/SoulkillerServer", "/SoulkillerServer/ui/", "/EdgerunnerAIFrameworkServer/health.php"):
+            self.assertTrue(grant.search(path), path)
+        for path in ("/DemoServer/api/", "/custom-mods/x/", "/HerikaServer/", "/SoulkillerServerX", "/"):
+            self.assertFalse(grant.search(path), path)
+        # Every shared denial is repeated after the grant; the other mod's proxy and redirect are not.
+        for pattern in (mod.GIT_DENY_URL, mod.SOURCE_DENY_URL, r"(api|drivers|managers|core|workers|bin)"):
+            self.assertIn(pattern, dedicated.split("Require all granted")[1])
+        self.assertNotIn("DemoServer/api/ws", dedicated)
+        self.assertNotIn("RedirectMatch", dedicated)
+        # A port-only web block adds no folder rules, so the whole mod folder stays served as before.
+        self.assertNotIn(f'<DirectoryMatch "^{re.escape(folder)}', text)
+        # With public folders, the named alias gets the private-folder denial on both listeners, and the
+        # shared part is byte for byte what the same mod renders without web.port.
+        aliases = [("EdgerunnerAIFrameworkServer", folder)]
+        public = dict(parsed["web"], public=["ui"])
+        portless = {key: value for key, value in public.items() if key != "port"}
+        text = mod.web_site_text(19000, roots=["DemoServer", "SoulkillerServer"], named_aliases=aliases,
+                                 web=[other, (folder, ["/SoulkillerServer"], public, "ui/", 0)])
+        plain = mod.web_site_text(19000, roots=["DemoServer", "SoulkillerServer"], named_aliases=aliases,
+                                  web=[other, (folder, ["/SoulkillerServer"], portless, "ui/", 0)])
+        self.assertEqual(text.split("Listen 127.0.0.1:8170\n")[0], plain)
+        alias_deny = '\t<LocationMatch "^/+EdgerunnerAIFrameworkServer(/+(?!/|(ui)(/|$))|$)">\n\t\tRequire all denied\n'
+        shared, dedicated = text.split("</VirtualHost>\n")[:2]
+        for vhost in (shared, dedicated):
+            self.assertIn(alias_deny, vhost.split("Require all granted")[-1])
+            self.assertIn('RedirectMatch "^/EdgerunnerAIFrameworkServer/?$" "/EdgerunnerAIFrameworkServer/ui/"', vhost)
+
     def test_optional_assets(self):
         self.assertEqual(mod.parse_manifest(manifest())["assets"], {})
         parsed = mod.parse_manifest(manifest(assets={"icon": "ui/images/icon.png", "banner": "ui/b.JPEG"}))
@@ -1460,6 +1524,89 @@ class RegistryLifecycleTests(unittest.TestCase):
         self.assertEqual(document["banner_url"], "")
         for tampered in ({"icon": "https://evil.example/a.png"}, {"icon": "../x/ui/icon.png"}, "ui/icon.png"):
             self.assertEqual(mod.status_entry(dict(old, assets=tampered), False)["icon_url"], "", tampered)
+
+    def test_setup_web_checks_each_web_port_and_status_reports_it(self):
+        if os.name == "nt":
+            self.skipTest("needs POSIX modes and links")
+        self.as_root_owner()
+        for folder in ("sites-available", "sites-enabled", "conf-enabled"):
+            os.makedirs(mod.APACHE_DIR + "/" + folder)
+        site = mod.APACHE_DIR + "/sites-available/" + mod.WEB_SITE + ".conf"
+        names = ("apache_running", "port_free", "run", "apply_apache", "RESERVED_PORT_OWNERS", "CUSTOM_BIND")
+        saved = {name: getattr(mod, name) for name in names}
+        self.addCleanup(lambda: [setattr(mod, name, value) for name, value in saved.items()])
+
+        class Result:
+            returncode = 0
+        applied, busy = [], set()
+        mod.RESERVED_PORT_OWNERS = {8170: "example-server"}  # any mod the registry gives a block
+        mod.apache_running = lambda: True
+        mod.port_free = lambda port: port not in busy
+        mod.run = lambda command, **kwargs: Result()
+        mod.apply_apache = lambda reload, port, restart=False, *dedicated: applied.append((port, restart, dedicated))
+        entry = dict(self.entry(), web={"port": 8170})
+        mod.write_entry(entry)
+
+        busy.add(8170)
+        with self.assertRaises(mod.ModError) as caught:
+            mod.setup_web()
+        self.assertIn("Port 8170, the web.port of example-server, is already in use", str(caught.exception))
+        self.assertFalse(os.path.lexists(site))
+        busy.clear()
+        with open(mod.APACHE_DIR + "/conf-enabled/other.conf", "w") as handle:
+            handle.write("Listen 8170\n")
+        with self.assertRaises(mod.ModError) as caught:
+            mod.setup_web()
+        self.assertIn("already used by Apache in", str(caught.exception))
+        os.unlink(mod.APACHE_DIR + "/conf-enabled/other.conf")
+
+        # The real apply_apache waits for each listener; a silent web.port rolls the site back and reloads.
+        commands, clock = [], iter(range(0, 100, 10))
+        mod.apply_apache = saved["apply_apache"]
+        mod.run = lambda command, **kwargs: commands.append(command) or Result()
+
+        def connect(address, timeout=None):
+            if address[1] == 8170:
+                raise OSError("refused")
+            return mod.socket.socket()
+        for target, name, value in ((mod.socket, "create_connection", connect),
+                                    (mod.time, "monotonic", lambda: next(clock)), (mod.time, "sleep", lambda s: None)):
+            self.addCleanup(setattr, target, name, getattr(target, name))
+            setattr(target, name, value)
+        with self.assertRaises(mod.ModError) as caught:
+            mod.setup_web()
+        self.assertIn("nothing answered on 127.0.0.1:8170", str(caught.exception))
+        self.assertFalse(os.path.lexists(site))
+        self.assertEqual(commands.count(["/etc/init.d/apache2", "reload"]), 2)
+        mod.run = lambda command, **kwargs: Result()
+        mod.apply_apache = lambda reload, port, restart=False, *dedicated: applied.append((port, restart, dedicated))
+
+        mod.setup_web()
+        with open(site) as handle:
+            self.assertIn("\nListen 127.0.0.1:8170\n<VirtualHost 127.0.0.1:8170>\n", handle.read())
+        self.assertEqual(applied[-1], (19000, False, (8170,)))
+        # Once our enabled live site declares it, the port being in use is our own Apache.
+        os.symlink(site, mod.APACHE_DIR + "/sites-enabled/" + mod.WEB_SITE + ".conf")
+        busy.update({19000, 8170})
+        mod.CUSTOM_BIND = "0.0.0.0"
+        mod.setup_web()
+        self.assertEqual(applied[-1], (19000, True, (8170,)))
+        mod.CUSTOM_BIND = saved["CUSTOM_BIND"]
+
+        document = mod.status_entry(entry, False)
+        self.assertEqual(document["port_url"], "http://127.0.0.1:8170/custom-mods/example-server/")
+        self.assertEqual(document["dashboard_url"], "http://127.0.0.1:19000/custom-mods/example-server/ui/")
+        self.assertEqual(mod.status_entry(self.entry(), False)["port_url"], "")
+        # A stored port the registry no longer reserves for the mod stops setup-web, with nothing changed.
+        mod.RESERVED_PORT_OWNERS = {}
+        with open(site) as handle:
+            before = handle.read()
+        with self.assertRaises(mod.ModError) as caught:
+            mod.setup_web()
+        self.assertIn("web settings of example-server are damaged", str(caught.exception))
+        with open(site) as handle:
+            self.assertEqual(handle.read(), before)
+        self.assertEqual(mod.status_entry(entry, False)["port_url"], "")
 
     def test_status_projects_optional_metadata_and_tolerates_old_entries(self):
         old = self.entry()

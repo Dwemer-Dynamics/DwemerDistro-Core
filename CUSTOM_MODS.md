@@ -150,9 +150,10 @@ served as described above and below.
 
 | Key | Rule |
 |---|---|
-| `public` | Required. 1-10 folders. Only these are served; every other path in the mod answers `403` on every listener. `dashboard_path`, `health_path` and `assets` must be inside them. |
+| `public` | Required unless `port` is set. 1-10 folders. Only these are served; every other path in the mod answers `403` on every listener. `dashboard_path`, `health_path` and `assets` must be inside them. |
 | `front_controllers` | Optional tracked `index.php` files in a public folder. A path below that folder that is not a file goes to it (Apache `FallbackResource`). |
 | `websocket` | Optional path in a public folder. Apache proxies it to `ws://127.0.0.1:<internal port>/ws`. |
+| `port` | Optional whole number. The mod's own dedicated listener port. It must come from a port block reserved for this mod in `etc/dwemerdistro-products.json`. |
 
 - The internal port (`28200`-`28299`) is assigned on install, stored in the registry entry as
   `websocket_port`, and kept across updates and removal. The mod reads it from the
@@ -163,6 +164,36 @@ served as described above and below.
 - The mod's root URL redirects to `dashboard_path`.
 - The rules are written before the mod's files are placed, and before an updated version
   runs. If they cannot be applied, the operation stops.
+
+#### Dedicated port (`web.port`)
+
+A mod may also be served on its own port, for example so that game clients keep one fixed
+address. Version 1 and version 2 manifests both accept it.
+
+```json
+"web": {"port": 8170}
+```
+
+- The port must be a whole number in a block under `port_reservations` in
+  `etc/dwemerdistro-products.json`. A mod owns a block when the block's key is its id, or
+  when `port_reservation_owners` maps the key to its id (for example
+  `"soulkiller": "edgerunner-ai-framework"`). Ports `19000`-`19999` and `28200`-`28299` are
+  never accepted. To give a new mod a dedicated port, reserve a block for it there; no other
+  Core change is needed.
+- With only `port`, `public` may be left out and the whole mod folder stays served as before.
+  With `public`, the public-folder rules above apply on both listeners.
+- `setup-web` adds `Listen <address>:<port>` and a second virtual host on the same address as
+  the shared listener (`CUSTOM_MODS_BIND`). It grants only that mod's routes: its canonical
+  route, its old `/custom-mods/<id>` alias after a migration, and any historical folder names
+  that alias to the same checkout. Every other path answers `403`, and every shared denial
+  applies there too.
+- `setup-web` stops and changes nothing when another enabled Apache config or another
+  program already uses the port. The message names the mod's `web.port`. If Apache does not
+  answer on every listener within 5 seconds, the previous site file returns.
+- The registry entry is checked again each time `setup-web` runs. A stored port that is no
+  longer reserved for the mod stops `setup-web` with nothing changed.
+- `status` reports `port_url`, the mod's route on its dedicated port (empty without one).
+  `dashboard_url` and `health_url` stay on the shared port.
 
 ### Denied source folders
 
@@ -384,7 +415,7 @@ The repository must contain `dwemer-mod.json` at its root on its default branch,
 | `setup.migrate_script` | Tracked `.php` script, safe to run repeatedly. It reads `config_path` and exits non-zero on failure. |
 | `setup.service_script` | Optional tracked `.sh` file (same path rules) that starts and stops the mod's own background worker. See [Mod services](#mod-services). |
 | `setup.composer_json` | Optional tracked `composer.json` with a tracked `composer.lock` beside it and no tracked `vendor/`. See [PHP packages](#php-packages). |
-| `web` | Optional public folders, front controllers and WebSocket path. See [Public folders, routes and WebSocket](#public-folders-routes-and-websocket). |
+| `web` | Optional public folders, front controllers, WebSocket path and dedicated port. See [Public folders, routes and WebSocket](#public-folders-routes-and-websocket). |
 | `branches` | Optional `{"default": "main", "allowed": ["main", "dev", "unstable"]}`. At most 10 branch names; `default` must be in `allowed`. See below. |
 | `server_folder` | Optional `"<Name>Server"`: install directly in `/var/www/html/<Name>Server`. See [Direct server folders](#direct-server-folders). |
 | `assets` | Optional `{"icon": "...", "banner": "..."}`; either key may be left out. Each is a relative path (same rules as above) to a tracked `.png`, `.jpg`, or `.jpeg` file. URLs are not accepted. |
