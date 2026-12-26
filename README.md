@@ -31,7 +31,7 @@ Each product gets a block of 10 ports. 8180 to 8189 are skipped because ComfyUI 
 
 Legacy HerikaServer and the dashboard keep 8081. Lorkhan keeps 8090. See the [assistant callback setup](ASSISTANT_API.md) when moving an existing CHIM installation.
 
-A product can set `dashboard_path` (for example `"/chim/ui/"`) in the registry. When that product is installed, server start opens `http://<server IP>:<port><dashboard_path>` in place of the Dwemer Dashboard. With none installed, the Dwemer Dashboard opens as before. The launcher's dashboard setting still turns the browser launch off.
+A product can set `dashboard_path` (for example `"/chim/ui/"`) in the registry. When that product is installed and the page answers, server start opens `http://<server IP>:<port><dashboard_path>` in place of the Dwemer Dashboard. Otherwise the Dwemer Dashboard opens as before. The launcher's dashboard setting still turns the browser launch off.
 
 ## Reign and UTF-8
 

@@ -627,8 +627,8 @@ if [ -z "$L_MCPSERVER" ]; then
 	echo CHIM MCP Server: http://$ipaddress:3100
 fi
 
-# An installed product that declares a dashboard_path opens in place of the Dwemer Dashboard.
-dashboard_urls=$(python3 -I - "$products_registry" "$ipaddress" <<'PY'
+# An installed product that declares a dashboard_path and answers opens in place of the Dwemer Dashboard.
+product_dashboard_urls=$(python3 -I - "$products_registry" "$ipaddress" <<'PY'
 import json, os, re, sys
 
 try:
@@ -646,6 +646,10 @@ except (OSError, ValueError, KeyError, TypeError):
     pass
 PY
 )
+dashboard_urls=""
+for product_dashboard_url in $product_dashboard_urls; do
+	curl -sf -o /dev/null --max-time 3 "$product_dashboard_url" && dashboard_urls+=" $product_dashboard_url"
+done
 [ -n "$dashboard_urls" ] || dashboard_urls="http://$ipaddress:8081/Dwemer-Dashboard/index.php"
 
 if [ "$DASHBOARD_AUTOOPEN" = "0" ]; then
