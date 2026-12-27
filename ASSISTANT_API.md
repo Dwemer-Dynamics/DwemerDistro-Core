@@ -122,6 +122,13 @@ chat clients get 403 `permission_denied`.
 
 ## Web assistant
 
+Core applies the same base rules to Launcher and web prompts. The Launcher gets on-demand
+[mod references](ASSISTANT.md#mod-guides). Web clients supply their own product guidance and
+interface rules through the manifest. They retain separate conversations and tool access.
+For the two engines hosted in the Launcher, external thread start and resume return
+`assistantInstructions` alongside the tool definitions. The Launcher prepends that text to
+its own instructions. Older Core versions omit the field.
+
 A web client also talks to the DwemerDistro assistant itself, with its own tools. Any web client can; nothing
 in Core names one. The Launcher's assistant is the brain: Core runs the engine the user picked in the Launcher,
 and the client supplies tools and a front end.

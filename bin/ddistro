@@ -108,6 +108,7 @@ def load_products(reserved):
                 raise ValueError(f"{entry['id']} conflicts with a reserved port")
         products = {product["id"]: {"name": product["name"], "aliases": product["aliases"],
                                     "branches": product["branches"], "root": product["root"],
+                                    "guide_root": product.get("deployed_root") or product["root"],
                                     "database": product["database"],
                                     "apache_error_log": product.get("apache_error_log", "")} for product in entries}
         logs = {product["id"]: (product["logs"]["dir"], list(product["logs"]["files"])) for product in entries}
@@ -119,6 +120,7 @@ def load_products(reserved):
                 raise ValueError("each product's logs need an absolute dir and a list of plain file names")
         for product in products.values():
             if not isinstance(product["root"], str) or not product["root"].startswith("/") \
+                    or not isinstance(product["guide_root"], str) or not product["guide_root"].startswith("/") \
                     or not isinstance(product["database"], str) or not isinstance(product["apache_error_log"], str) \
                     or "/" in product["apache_error_log"]:
                 raise ValueError("each product needs an absolute root, a database and a plain Apache error log name")
@@ -154,6 +156,7 @@ BLOCKER_REASONS = {79: "tracked-changes", 80: "untracked-files"}
 USAGE = """Usage: ddistro <command> [arguments] [--json] [--request-id ID]
 
   version | capabilities | products
+  guide [id]
   status [product]
   logs <product|apache|postgres> [--log NAME] [--lines N] [--query TEXT] [--since YYYY-MM-DDTHH:MM:SSZ]   (N <= 400)
   server status [product]
@@ -454,7 +457,7 @@ def cmd_capabilities(opts, ctx):
     external_engine, external_engine_reason = external_engine_ready(foundations)
     tools = [{"name": "ddistro_read", "mutates": False,
               "operations": ["inventory", "status", "models", "logs", "health", "performance", "model_options",
-                             "update_check"],
+                             "update_check", "guide"],
               "max_log_lines": 400, "log_filters": ["query", "since"],
               # Shared logs are read with log_source; product is a server only (older
               # threads may still send product apache/postgres for logs, which stays valid).
@@ -527,6 +530,7 @@ def cmd_capabilities(opts, ctx):
             {"name": "update-check", "arguments": ["[product]"], "mutates": False},
             # Any user may run it; as another user, unreadable folders are reported as unreadable.
             {"name": "inventory", "mutates": False},
+            {"name": "guide", "arguments": ["[id]"], "mutates": False},
             {"name": "health", "arguments": ["[product]"], "mutates": False},
             # Root measures the PostgreSQL SELECT 1; other users get it skipped (requires_root).
             {"name": "performance", "arguments": ["[product]"], "mutates": False},
@@ -3192,7 +3196,7 @@ def inventory_text(value, limit=INVENTORY_STRING_CHARS):
     return clean_line(re.sub(r"[\t\r\n]", " ", value[:limit * 2]))[:limit] if type(value) is str else ""
 
 
-def inventory_custom_mods():
+def inventory_custom_mods(*, include_guide_roots=False):
     """Registry entries from ddistro_custom_mod status (no health check, no network); a few fields only."""
     section = {"available": False, "reason": "", "truncated": False, "items": []}
     try:
@@ -3219,11 +3223,55 @@ def inventory_custom_mods():
                           "state": state if type(state) is str and STATE_TOKEN.match(state) else "unknown",
                           "branch": inventory_text(mod.get("branch")),
                           "commit": commit if type(commit) is str and INVENTORY_COMMIT.match(commit) else ""})
+            if include_guide_roots and state == "ready":
+                # Only the two registered installation layouts. Never accept a path from a caller.
+                folder = mod.get("server_folder", "")
+                if folder == "" or (isinstance(folder, str) and re.fullmatch(r"[A-Z][A-Za-z0-9]{0,40}Server", folder)):
+                    root = "/var/www/html/" + (folder or "custom-mods/" + mod["id"])
+                    if mod.get("folder") == root:
+                        items[-1]["guide_root"] = root
     except (ValueError, UnicodeDecodeError):
         section["reason"] = "helper_protocol"
         return section
     section.update(available=True, truncated=len(items) > INVENTORY_MAX_MODS, items=items[:INVENTORY_MAX_MODS])
     return section
+
+
+def cmd_guide(opts, ctx):
+    """List available mod guides or read one fixed, bounded reference from its installed server."""
+    wanted = opts.get("id")
+    wanted = ALIASES.get(wanted, wanted)
+    roots = {key: (spec["name"], spec["guide_root"]) for key, spec in PRODUCTS.items()}
+    complete = True
+    if wanted not in roots:
+        custom = inventory_custom_mods(include_guide_roots=True)
+        complete = custom["available"] and not custom["truncated"]
+        for mod in custom["items"]:
+            if "guide_root" in mod:
+                roots.setdefault(mod["id"], (mod["name"], mod["guide_root"]))
+    try:
+        web_group = grp.getgrnam("www-data").gr_gid
+    except KeyError:
+        web_group = None
+    owners = health_owners(True)
+    guides = []
+    for key, (name, root) in roots.items():
+        if wanted and wanted != key:
+            continue
+        for source in ("ASSISTANT_GUIDE.md", "README.md"):
+            text = health_read_small(root + "/" + source, owners, limit=16 * 1024, writable_group=web_group)
+            if not text or not text.strip() or "\x00" in text or "\ufffd" in text:
+                continue
+            item = {"id": key, "name": name, "source": source}
+            if wanted:
+                guide = redact(text.strip())
+                return dict(item, guide=guide), guide
+            guides.append(item)
+            break
+    if wanted:
+        raise CliError("not_found", "No readable guide for this mod. Check inventory and the installed version.")
+    return {"guides": guides, "complete": complete}, "\n".join(
+        f"{item['id']}  {item['name']}" for item in guides) or "No mod guides found."
 
 
 def cmd_inventory(opts, ctx):
@@ -5707,6 +5755,7 @@ def command_words(argv):
 
 
 COMMANDS = {"version": cmd_version, "capabilities": cmd_capabilities, "products": cmd_products,
+            "guide": cmd_guide,
             "status": cmd_status, "logs": cmd_logs, "server status": cmd_server_status,
             "server update": cmd_server_update, "agent status": cmd_agent_status, "agent probe": cmd_agent_probe,
             "models": cmd_models, "inventory": cmd_inventory, "health": cmd_health, "performance": cmd_performance,
@@ -5805,7 +5854,7 @@ def parse_command(rest, ctx):
             positional.append(token)
         index += 1
     required = {"logs": 1, "server update": 1}.get(name, 0)
-    allowed = 1 if name in ("status", "health", "performance", "server status", "logs", "server update", "update-check") else 0
+    allowed = 1 if name in ("status", "health", "performance", "server status", "logs", "server update", "update-check", "guide") else 0
     if not required <= len(positional) <= allowed:
         raise CliError("invalid_argument", f"Wrong number of arguments for {name}.\n" + USAGE)
     if name == "logs":
@@ -5831,6 +5880,10 @@ def parse_command(rest, ctx):
     elif name == "agent home-config-repair":
         if not re.match(r"^[0-9a-f]{64}\Z", opts.get("sha256", "")):
             raise CliError("invalid_argument", "agent home-config-repair needs --sha256 with the 64-hex hash from agent home-config.")
+    elif name == "guide" and positional:
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", positional[0]):
+            raise CliError("invalid_argument", "guide needs a registered mod id.")
+        opts["id"] = positional[0]
     elif positional:
         opts["product"] = resolve_product(positional[0])
     return opts
