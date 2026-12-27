@@ -122,6 +122,9 @@ chat clients get 403 `permission_denied`.
 
 ## Web assistant
 
+For a server that handles both web and game requests, follow the
+[mod integration guide](ASSISTANT_INTEGRATION.md#2-give-the-mods-own-chat-automatic-context).
+
 Core applies the same base rules to Launcher and web prompts. The Launcher gets on-demand
 [mod references](ASSISTANT.md#mod-guides). Web clients supply their own product guidance and
 interface rules through the manifest. They retain separate conversations and tool access.

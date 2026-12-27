@@ -340,6 +340,9 @@ written, and no connector is created.
 
 ## Mod guides
 
+See [Add Assistant guidance to a mod](ASSISTANT_INTEGRATION.md) for a guide template,
+automatic web and in-game context, and verification steps.
+
 Core supplies shared Assistant instructions for the Launcher and web clients. The Launcher keeps its
 full maintenance instructions and loads mod details only when relevant. The Launcher model calls
 `ddistro_read` with `{"operation":"guide"}` for an index of IDs, names and source filenames, or

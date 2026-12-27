@@ -1,5 +1,8 @@
 # Custom mods
 
+To make the mod discoverable by the Launcher Assistant, include a
+[mod guide](ASSISTANT_INTEGRATION.md) in the installed server root.
+
 ## Published client/server packages (manifest version 2)
 
 Version 1 Git/branch installations keep their existing lifecycle. Version 2 adds
