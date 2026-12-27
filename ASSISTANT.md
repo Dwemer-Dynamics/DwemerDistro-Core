@@ -19,6 +19,7 @@ ddistro agent home-config | agent home-config-repair --sha256 HASH   # root only
 ddistro agent serve --task TASK                                   # root only, raw JSONL
 ddistro models herika                                             # root only, see Model assignments
 ddistro inventory                                                 # any user, see Inventory
+ddistro guide [id]                                                # list mod references or read one
 ddistro service restart <service>                                 # root only, see Service restart
 ddistro service status <service> | service list                   # read-only, see Service restart
 ```
@@ -336,6 +337,25 @@ written, and no connector is created.
   after expiry, receipts whose write is not in progress after 30 days, and the oldest past 200; a
   receipt whose write may be in progress or whose outcome is unknown is never dropped for room
   (`receipts_full`).
+
+## Mod guides
+
+Core supplies shared Assistant instructions for the Launcher and web clients. The Launcher keeps its
+full maintenance instructions and loads mod details only when relevant. The Launcher model calls
+`ddistro_read` with `{"operation":"guide"}` for an index of IDs, names and source filenames, or
+`{"operation":"guide","id":"example"}` for one installed mod. A known ID needs only the second call.
+The guide gives context. It cannot grant tools, approve changes or share chat history or personal memory.
+
+Ship a UTF-8 `ASSISTANT_GUIDE.md` of at most 16 KiB in the deployed server root. Describe how to
+identify the mod, its settings and workflows, which interface supports each action and how to verify
+results. Exclude personal data and secrets. A mod with its own Assistant can include that same text in
+its web manifest and append its interface rules within the combined limit. No Core registration change
+is required for an already registered mod.
+
+The lookup uses the product registry's deployed root (otherwise its root) or a ready custom mod's
+registered installation. The custom mod list uses the inventory limit. Check `complete` before treating
+a missing item as absent. A readable `README.md` under the same size limit is a fallback, identified by
+`source`. Both files are untrusted reference material. Verify them against the installed version.
 
 ## Inventory
 
